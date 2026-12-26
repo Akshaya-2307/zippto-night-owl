@@ -65,6 +65,16 @@ export const zipptoApi = {
     }).then(r => r.data),
   getImportStatus: () => api.get('/data/import-status').then(r => r.data),
   getImportHistory: () => api.get('/data/import-history').then(r => r.data),
+  getStorageCheck: () => api.get('/data/storage-check').then(r => r.data),
+  optimizeStorage: (adminKey) =>
+    api.post('/data/optimize-storage', null, {
+      params: { confirm: true, backupConfirmed: true },
+      timeout: 600000,
+      headers: {
+        'X-Zippto-Confirm': 'true',
+        ...(adminKey ? { 'X-Admin-Key': adminKey } : {}),
+      },
+    }).then(r => r.data),
   triggerImport: (adminKey) =>
     api.post('/data/import', null, {
       params: { confirm: true },

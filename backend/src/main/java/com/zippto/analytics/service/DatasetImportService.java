@@ -8,6 +8,7 @@ import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.repository.ImportRunRepository;
 import com.zippto.analytics.service.DatasetPersistenceService.AuditLogRow;
 import com.zippto.analytics.service.DatasetPersistenceService.BatchWriter;
+import com.zippto.analytics.service.DatasetPersistenceService.CompressionMigrationReport;
 import com.zippto.analytics.service.DatasetPersistenceService.StorageBudgetReport;
 import com.zippto.analytics.service.DatasetPersistenceService.StorageOptimizationResult;
 import jakarta.annotation.PostConstruct;
@@ -183,6 +184,30 @@ public class DatasetImportService {
             m.put("message", r.getMessage());
             return m;
         }).toList();
+    }
+
+    public Map<String, Object> inspectStorageAndBudget() {
+        Map<String, Object> snap = persistenceService.inspectStorageSnapshot();
+        StorageBudgetReport budget = persistenceService.assessPreImportStorageBudget(
+            325642, 10005, 42000, mysqlVolumeLimitMb
+        );
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("snapshot", snap);
+        out.put("budget", budget);
+        out.put("allowImport", !budget.available() || budget.fitsWithinLimit());
+        out.put("volumeLimitMb", mysqlVolumeLimitMb);
+        return out;
+    }
+
+    public CompressionMigrationReport optimizeStorageWithBackupConfirmation(boolean backupConfirmed) {
+        if (!running.compareAndSet(false, true)) {
+            throw new IllegalStateException("An import or storage maintenance job is already running.");
+        }
+        try {
+            return persistenceService.convertPopulatedTablesToKeyBlockSize4(mysqlVolumeLimitMb, backupConfirmed);
+        } finally {
+            running.set(false);
+        }
     }
 
     public Map<String, Object> importFromConfiguredDirectory() {

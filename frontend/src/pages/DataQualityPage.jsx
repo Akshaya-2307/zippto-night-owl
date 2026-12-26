@@ -43,7 +43,8 @@ export default function DataQualityPage() {
   const [loading, setLoading] = useState(true)
   const [importing, setImporting] = useState(false)
   const [liveStatus, setLiveStatus] = useState(null)
-  const [modalMode, setModalMode] = useState(null) // 'import' | 'upload' | 'unlock' | null
+  const [modalMode, setModalMode] = useState(null) // 'import' | 'upload' | 'unlock' | 'compress' | null
+  const [backupConfirmed, setBackupConfirmed] = useState(false)
   const [pendingZipFile, setPendingZipFile] = useState(null)
   const [adminKeyRequired, setAdminKeyRequired] = useState(false)
   const [sessionAdminKey, setSessionAdminKey] = useState(() => readSessionAdminKey())
@@ -111,6 +112,14 @@ export default function DataQualityPage() {
     setModalMode('import')
   }
 
+  const openCompressModal = () => {
+    setAuthError(null)
+    setActionError(null)
+    setAdminKeyInput('')
+    setBackupConfirmed(false)
+    setModalMode('compress')
+  }
+
   const openUnlockModal = () => {
     setAuthError(null)
     setAdminKeyInput('')
@@ -164,6 +173,10 @@ export default function DataQualityPage() {
       setAuthError('Valid X-Admin-Key is required in production. Enter your admin key below.')
       return
     }
+    if (modalMode === 'compress' && !backupConfirmed) {
+      setAuthError('Please confirm that you have backed up existing database data before compressing tables.')
+      return
+    }
 
     const mode = modalMode
     const zipFile = pendingZipFile
@@ -174,13 +187,19 @@ export default function DataQualityPage() {
     setImporting(true)
     setLiveStatus({
       inProgress: true,
-      progressPct: 5,
-      currentStage: mode === 'upload' ? 'UPLOADING_AND_VALIDATING_ZIP' : 'VALIDATING_FILES',
+      progressPct: mode === 'compress' ? 50 : 5,
+      currentStage: mode === 'upload'
+        ? 'UPLOADING_AND_VALIDATING_ZIP'
+        : mode === 'compress'
+        ? 'OPTIMIZING_MYSQL_COMPRESSION'
+        : 'VALIDATING_FILES',
     })
 
     try {
       const res = mode === 'upload'
         ? await zipptoApi.uploadDatasetZip(zipFile, activeKey)
+        : mode === 'compress'
+        ? await zipptoApi.optimizeStorage(activeKey)
         : await zipptoApi.triggerImport(activeKey)
 
       if (activeKey) {
@@ -189,10 +208,15 @@ export default function DataQualityPage() {
       }
       setPendingZipFile(null)
       setAdminKeyInput('')
-      setLiveStatus(res)
+      setBackupConfirmed(false)
+      if (mode !== 'compress') {
+        setLiveStatus(res)
+      }
       notify(
         mode === 'upload'
           ? `ZIP uploaded & imported: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders.`
+          : mode === 'compress'
+          ? res.message || `MySQL tables compressed to ${res.afterPhysicalMb} MB.`
           : `Import completed: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders loaded.`,
         'success'
       )
@@ -213,7 +237,10 @@ export default function DataQualityPage() {
       } else {
         setPendingZipFile(null)
         setActionError(serverMsg)
-        notify(`${mode === 'upload' ? 'ZIP import' : 'Import'} failed: ${serverMsg}`, 'error')
+        notify(
+          `${mode === 'upload' ? 'ZIP import' : mode === 'compress' ? 'Storage optimization' : 'Import'} failed: ${serverMsg}`,
+          'error'
+        )
       }
     } finally {
       setImporting(false)
@@ -233,6 +260,10 @@ export default function DataQualityPage() {
   ]
 
   const isSessionUnlocked = Boolean(sessionAdminKey)
+  const storageDiag = summary?.storageDiagnostics
+  const needsK4Compression = Boolean(
+    storageDiag?.available && storageDiag?.compressionKeyBlock4Supported && storageDiag?.ordersKeyBlockSize !== 4
+  )
 
   return (
     <div className="z-page-stack">
@@ -244,6 +275,11 @@ export default function DataQualityPage() {
             <span className={`z-badge ${summary?.status === 'COMPLETED' ? 'z-badge-positive' : 'z-badge-warning'}`}>
               {summary?.status || 'NOT_IMPORTED'}
             </span>
+            {storageDiag?.available && (
+              <span className={`z-badge ${storageDiag?.ordersKeyBlockSize === 4 ? 'z-badge-positive' : 'z-badge-warning'}`}>
+                MySQL: {storageDiag.physicalTablespaceMb || storageDiag.totalAllocatedMb} MB (k={storageDiag.ordersKeyBlockSize || 'dyn'})
+              </span>
+            )}
             {adminKeyRequired && (
               isSessionUnlocked ? (
                 <button
@@ -270,6 +306,12 @@ export default function DataQualityPage() {
         action={
           <div className="flex items-center gap-2 flex-wrap">
             <input ref={fileInputRef} type="file" accept=".zip" onChange={handleZipSelected} className="hidden" />
+            {needsK4Compression && (
+              <motion.button whileTap={{ scale: 0.97 }} onClick={openCompressModal} disabled={importing} className="z-btn z-btn-secondary">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Compress DB (k=4)
+              </motion.button>
+            )}
             <motion.button whileTap={{ scale: 0.97 }} onClick={() => fileInputRef.current?.click()} disabled={importing} className="z-btn z-btn-secondary">
               <Upload className="h-3.5 w-3.5" />
               Upload Dataset ZIP
@@ -356,6 +398,8 @@ export default function DataQualityPage() {
                       ? 'Confirm & Authorize Dataset ZIP Upload'
                       : modalMode === 'unlock'
                       ? 'Authorize Admin Ingestion Key'
+                      : modalMode === 'compress'
+                      ? 'Compress InnoDB Tables (KEY_BLOCK_SIZE=4)'
                       : 'Confirm Staged Dataset Re-Import'}
                   </h3>
                   <p className="z-card-subtitle mt-1 leading-relaxed">
@@ -363,8 +407,21 @@ export default function DataQualityPage() {
                       ? `Selected archive: ${pendingZipFile.name} (${(pendingZipFile.size / (1024 * 1024)).toFixed(2)} MB). Files are validated in staging before atomically updating MySQL.`
                       : modalMode === 'unlock'
                       ? 'Enter the backend ZIPPTO_ADMIN_API_KEY once to authorize dataset uploads and staged re-imports for this tab session. Never stored in Vite bundles or public storage.'
+                      : modalMode === 'compress'
+                      ? 'Non-destructively alters refunds, experiment_assignments, customers, and orders to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 (preserving all rows, indexes, and foreign keys) and recalculates peak storage.'
                       : 'Validates all 7 dataset files from the configured backend directory, re-runs UTC→IST normalization and deduplication, and atomically replaces MySQL analytics records.'}
                   </p>
+                  {modalMode === 'compress' && (
+                    <label className="mt-3 flex items-start gap-2 text-xs cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={backupConfirmed}
+                        onChange={e => setBackupConfirmed(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>I confirm existing production MySQL data has been backed up before converting non-empty tables.</span>
+                    </label>
+                  )}
                 </div>
               </div>
 
@@ -426,7 +483,11 @@ export default function DataQualityPage() {
                   </button>
                 ) : (
                   <button type="button" onClick={executeAuthorizedAction} className="z-btn z-btn-primary">
-                    {modalMode === 'upload' ? 'Authorize & Upload ZIP' : 'Confirm & Start Import'}
+                    {modalMode === 'upload'
+                      ? 'Authorize & Upload ZIP'
+                      : modalMode === 'compress'
+                      ? 'Confirm & Compress Tables'
+                      : 'Confirm & Start Import'}
                   </button>
                 )}
               </div>

@@ -465,6 +465,144 @@ class DatasetStorageAndRetryTest {
         assertFalse(executedDdls.stream().anyMatch(s -> s.startsWith("ALTER TABLE orders ROW_FORMAT")));
     }
 
+    @Test
+    void populatedCompressionRequiresBackupAndRespects500MbAlterBudget() {
+        List<String> executedDdls = new ArrayList<>();
+        JdbcTemplate stubJdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> queryForList(String sql, Class<T> elementType) throws DataAccessException {
+                return List.of(elementType.cast("PRIMARY"), elementType.cast("idx_orders_post_status_night"));
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType) throws DataAccessException {
+                if (sql.contains("@@innodb_file_per_table")) return requiredType.cast("1");
+                if (sql.contains("VERSION()")) return requiredType.cast("8.0.23");
+                if (sql.contains("@@innodb_page_size")) return requiredType.cast(16384L);
+                if (sql.contains("@@innodb_strict_mode")) return requiredType.cast("1");
+                if (sql.contains("FROM orders")) return requiredType.cast(1);
+                return requiredType.cast(1);
+            }
+
+            @Override
+            public Map<String, Object> queryForMap(String sql, Object... args) throws DataAccessException {
+                return Map.of("rowFormat", "Compressed", "createOptions", "row_format=COMPRESSED KEY_BLOCK_SIZE=8");
+            }
+
+            @Override
+            public void execute(String sql) throws DataAccessException {
+                executedDdls.add(sql);
+            }
+        };
+
+        DatasetPersistenceService svc = new DatasetPersistenceService(stubJdbc) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                boolean k4Done = executedDdls.contains("ALTER TABLE orders ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4");
+                return Map.ofEntries(
+                    Map.entry("available", true),
+                    Map.entry("compressionKeyBlock4Supported", true),
+                    Map.entry("innodbFilePerTable", "ON"),
+                    Map.entry("innodbPageSize", 16384L),
+                    Map.entry("ordersRowFormat", "Compressed"),
+                    Map.entry("ordersKeyBlockSize", k4Done ? 4 : 8),
+                    Map.entry("ordersSecondaryIndexCount", 5),
+                    Map.entry("ordersHasRows", true),
+                    Map.entry("physicalTablespaceMb", new BigDecimal(k4Done ? "50.04" : "72.04")),
+                    Map.entry("ordersPhysicalMb", new BigDecimal(k4Done ? "40.00" : "56.00")),
+                    Map.entry("systemTablespaceMb", new BigDecimal("190.00")),
+                    Map.entry("existingBinlogMb", new BigDecimal("20.00")),
+                    Map.entry("redundantOrdersIndexCount", 0)
+                );
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class,
+            () -> svc.convertPopulatedTablesToKeyBlockSize4(500.0, false));
+
+        var report = svc.convertPopulatedTablesToKeyBlockSize4(500.0, true);
+        assertTrue(report.compressionSupported());
+        assertEquals(List.of("refunds", "experiment_assignments", "customers", "orders"), report.convertedTables());
+        assertEquals(50.04, report.afterPhysicalMb());
+        assertTrue(report.recalculatedBudget().fitsWithinLimit());
+        assertTrue(report.recalculatedBudget().estimatedTotalPeakMb() < 460.0);
+        assertFalse(executedDdls.stream().anyMatch(s -> s.toUpperCase().contains("DROP TABLE") || s.toUpperCase().contains("TRUNCATE")));
+    }
+
+    @Test
+    void tidbEngineUses5GbBudgetAndChunkedDeleteAndBatchTransactions() throws Exception {
+        List<String> executedSqls = new ArrayList<>();
+        JdbcTemplate tidbStub = new JdbcTemplate() {
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType) throws DataAccessException {
+                if ("SELECT VERSION()".equals(sql)) {
+                    return requiredType.cast("8.0.11-TiDB-v7.5.2-serverless");
+                }
+                return null;
+            }
+
+            @Override
+            public int update(String sql) throws DataAccessException {
+                executedSqls.add(sql);
+                return 0;
+            }
+
+            @Override
+            public int update(String sql, Object... args) throws DataAccessException {
+                return 1;
+            }
+
+            @Override
+            public int[] batchUpdate(String sql, List<Object[]> batchArgs, int[] argTypes) throws DataAccessException {
+                executedSqls.add("BATCH:" + batchArgs.size());
+                return new int[batchArgs.size()];
+            }
+        };
+
+        DatasetPersistenceService svc = new DatasetPersistenceService(tidbStub) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.ofEntries(
+                    Map.entry("available", true),
+                    Map.entry("isTiDb", true),
+                    Map.entry("mysqlVersion", "8.0.11-TiDB-v7.5.2-serverless"),
+                    Map.entry("totalAllocatedMb", new BigDecimal("80.00")),
+                    Map.entry("ordersSecondaryIndexCount", 5),
+                    Map.entry("redundantOrdersIndexCount", 0)
+                );
+            }
+        };
+
+        assertTrue(svc.isTiDbEngine());
+        var budget = svc.assessPreImportStorageBudget(325642, 10005, 42000, 500.0);
+        assertTrue(budget.fitsWithinLimit(), "TiDB engine should automatically evaluate against 5 GB (5120 MB) Starter limit");
+        assertEquals(5120.0, budget.volumeLimitMb());
+
+        List<Object[]> rows = new ArrayList<>();
+        rows.add(new Object[24]);
+        svc.executeAtomicReplacement(
+            new BigDecimal("0.2200"), new BigDecimal("18.00"), new BigDecimal("4500.00"),
+            "tidb", msg -> {}, (writer, audit) -> writer.writeBatch("INSERT INTO orders VALUES (?)", rows, DatasetPersistenceService.ORDERS_SQL_TYPES)
+        );
+        assertTrue(executedSqls.contains("DELETE FROM orders LIMIT 10000"));
+        assertTrue(executedSqls.contains("BATCH:1"));
+    }
+
+    @Test
+    void tidbSchemaScriptContainsAllTablesWithoutStoredProcedures() throws Exception {
+        Path tidbSql = Path.of("..", "database", "tidb_schema_and_indexes.sql").toAbsolutePath().normalize();
+        String content = Files.readString(tidbSql);
+        assertFalse(content.toUpperCase().contains("CREATE PROCEDURE"), "TiDB Cloud Starter does not support stored procedures");
+        assertFalse(content.toUpperCase().contains("DELIMITER"), "TiDB SQL scripts must not use DELIMITER");
+        for (String tbl : List.of(
+            "customers", "stores", "riders", "promotions", "experiment_assignments",
+            "rider_costs", "packaging_costs", "orders", "refunds", "store_night_costs",
+            "import_runs", "data_quality_logs"
+        )) {
+            assertTrue(content.contains("CREATE TABLE IF NOT EXISTS " + tbl), "Missing table " + tbl);
+        }
+    }
+
     private void writeMinimalDataset(Path dir) throws Exception {
         Files.writeString(dir.resolve("cost_sheet.json"), """
             {

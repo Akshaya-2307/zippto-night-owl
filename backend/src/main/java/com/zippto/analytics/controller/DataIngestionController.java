@@ -95,6 +95,22 @@ public class DataIngestionController {
         return ResponseEntity.status(HttpStatus.CREATED).body(result);
     }
 
+    @GetMapping("/storage-check")
+    public ResponseEntity<Map<String, Object>> checkStorageBudget() {
+        return ResponseEntity.ok(importService.inspectStorageAndBudget());
+    }
+
+    @PostMapping("/optimize-storage")
+    public ResponseEntity<com.zippto.analytics.service.DatasetPersistenceService.CompressionMigrationReport> optimizeStorage(
+        @RequestParam(defaultValue = "false") boolean confirm,
+        @RequestParam(defaultValue = "false") boolean backupConfirmed,
+        @RequestHeader(value = "X-Zippto-Confirm", required = false) String confirmHeader,
+        @RequestHeader(value = "X-Admin-Key", required = false) String providedKey
+    ) {
+        authorizeDestructiveAction(confirm, confirmHeader, providedKey);
+        return ResponseEntity.ok(importService.optimizeStorageWithBackupConfirmation(backupConfirmed));
+    }
+
     @GetMapping("/import-status")
     public ResponseEntity<Map<String, Object>> getImportStatus() {
         return ResponseEntity.ok(importService.getLatestStatus());

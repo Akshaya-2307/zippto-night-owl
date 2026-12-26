@@ -1,8 +1,12 @@
 package com.zippto.analytics.service;
 
+import com.zippto.analytics.exception.DatabaseStorageFullException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -70,9 +74,24 @@ public class DatasetPersistenceService {
     };
 
     private final JdbcTemplate jdbc;
+    private PlatformTransactionManager transactionManager;
 
     public DatasetPersistenceService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
+    }
+
+    @Autowired(required = false)
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.transactionManager = transactionManager;
+    }
+
+    public boolean isTiDbEngine() {
+        try {
+            String ver = jdbc.queryForObject("SELECT VERSION()", String.class);
+            return ver != null && ver.toLowerCase(Locale.ROOT).contains("tidb");
+        } catch (Exception ex) {
+            return false;
+        }
     }
 
     public interface BatchWriter {
@@ -88,8 +107,47 @@ public class DatasetPersistenceService {
         void execute(BatchWriter writer, Consumer<AuditLogRow> auditWriter) throws Exception;
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    /**
+     * Replaces dataset atomically inside one transaction on standard MySQL, or using bounded
+     * chunked commits (< 10 MB per transaction) on TiDB Cloud to stay safely under TiDB's
+     * 100 MB single-transaction limit (txn-total-size-limit).
+     */
     public void executeAtomicReplacement(
+        BigDecimal grossMargin,
+        BigDecimal packagingCost,
+        BigDecimal nightStoreCost,
+        String costNotes,
+        Consumer<String> progressCallback,
+        StreamingPersistenceTask task
+    ) throws Exception {
+        if (isTiDbEngine()) {
+            executeChunkedTiDbReplacement(
+                grossMargin, packagingCost, nightStoreCost, costNotes, progressCallback, task
+            );
+            return;
+        }
+
+        if (transactionManager != null) {
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.executeWithoutResult(status -> {
+                try {
+                    runSingleTransactionReplacement(
+                        grossMargin, packagingCost, nightStoreCost, costNotes, progressCallback, task
+                    );
+                } catch (RuntimeException re) {
+                    throw re;
+                } catch (Exception ex) {
+                    throw new IllegalStateException(ex.getMessage(), ex);
+                }
+            });
+        } else {
+            runSingleTransactionReplacement(
+                grossMargin, packagingCost, nightStoreCost, costNotes, progressCallback, task
+            );
+        }
+    }
+
+    private void runSingleTransactionReplacement(
         BigDecimal grossMargin,
         BigDecimal packagingCost,
         BigDecimal nightStoreCost,
@@ -107,6 +165,100 @@ public class DatasetPersistenceService {
         deleteIfPopulated("stores");
         deleteIfPopulated("rider_costs");
 
+        upsertReferenceMetadata(grossMargin, packagingCost, nightStoreCost, costNotes, progressCallback);
+
+        BatchWriter writer = new BatchWriter() {
+            @Override
+            public void writeBatch(String sql, List<Object[]> rows) {
+                batchInsert(sql, rows, null);
+            }
+
+            @Override
+            public void writeBatch(String sql, List<Object[]> rows, int[] argTypes) {
+                batchInsert(sql, rows, argTypes);
+            }
+        };
+
+        task.execute(
+            writer,
+            logRow -> writeAuditLog(logRow)
+        );
+    }
+
+    private void executeChunkedTiDbReplacement(
+        BigDecimal grossMargin,
+        BigDecimal packagingCost,
+        BigDecimal nightStoreCost,
+        String costNotes,
+        Consumer<String> progressCallback,
+        StreamingPersistenceTask task
+    ) throws Exception {
+        progressCallback.accept("Clearing previous records in bounded TiDB transactions");
+        deleteInChunks("refunds", 10000);
+        deleteInChunks("store_night_costs", 10000);
+        deleteInChunks("orders", 10000);
+        deleteInChunks("experiment_assignments", 10000);
+        deleteInChunks("customers", 10000);
+        deleteInChunks("riders", 10000);
+        deleteInChunks("stores", 10000);
+        deleteInChunks("rider_costs", 10000);
+
+        runInShortTransaction(() ->
+            upsertReferenceMetadata(grossMargin, packagingCost, nightStoreCost, costNotes, progressCallback)
+        );
+
+        BatchWriter chunkedWriter = new BatchWriter() {
+            @Override
+            public void writeBatch(String sql, List<Object[]> rows) {
+                runInShortTransaction(() -> batchInsert(sql, rows, null));
+            }
+
+            @Override
+            public void writeBatch(String sql, List<Object[]> rows, int[] argTypes) {
+                runInShortTransaction(() -> batchInsert(sql, rows, argTypes));
+            }
+        };
+
+        task.execute(
+            chunkedWriter,
+            logRow -> runInShortTransaction(() -> writeAuditLog(logRow))
+        );
+    }
+
+    private void runInShortTransaction(Runnable action) {
+        if (transactionManager == null) {
+            action.run();
+            return;
+        }
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.executeWithoutResult(status -> action.run());
+    }
+
+    private void deleteInChunks(String tableName, int chunkLimit) {
+        while (true) {
+            int deleted;
+            if (transactionManager != null) {
+                TransactionTemplate tx = new TransactionTemplate(transactionManager);
+                tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                Integer count = tx.execute(status -> jdbc.update("DELETE FROM " + tableName + " LIMIT " + chunkLimit));
+                deleted = count == null ? 0 : count;
+            } else {
+                deleted = jdbc.update("DELETE FROM " + tableName + " LIMIT " + chunkLimit);
+            }
+            if (deleted < chunkLimit) {
+                break;
+            }
+        }
+    }
+
+    private void upsertReferenceMetadata(
+        BigDecimal grossMargin,
+        BigDecimal packagingCost,
+        BigDecimal nightStoreCost,
+        String costNotes,
+        Consumer<String> progressCallback
+    ) {
         progressCallback.accept("Persisting promotions and cost sheet");
         jdbc.update("""
             INSERT INTO promotions (promo_code, description, discount_pct, max_discount_inr, applies_to)
@@ -128,29 +280,16 @@ public class DatasetPersistenceService {
                 night_store_cost_inr = VALUES(night_store_cost_inr),
                 notes = VALUES(notes)
         """, grossMargin, packagingCost, nightStoreCost, costNotes);
+    }
 
-        BatchWriter writer = new BatchWriter() {
-            @Override
-            public void writeBatch(String sql, List<Object[]> rows) {
-                batchInsert(sql, rows, null);
-            }
-
-            @Override
-            public void writeBatch(String sql, List<Object[]> rows, int[] argTypes) {
-                batchInsert(sql, rows, argTypes);
-            }
-        };
-
-        task.execute(
-            writer,
-            logRow -> jdbc.update(
-                "INSERT INTO data_quality_logs (import_run_id, stage, issue_type, description, records_affected, sample_details) VALUES (?,?,?,?,?,?)",
-                new Object[]{
-                    logRow.importRunId(), logRow.stage(), logRow.issueType(),
-                    logRow.description(), logRow.recordsAffected(), logRow.sampleDetailsJson()
-                },
-                new int[]{Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.INTEGER, Types.VARCHAR}
-            )
+    private void writeAuditLog(AuditLogRow logRow) {
+        jdbc.update(
+            "INSERT INTO data_quality_logs (import_run_id, stage, issue_type, description, records_affected, sample_details) VALUES (?,?,?,?,?,?)",
+            new Object[]{
+                logRow.importRunId(), logRow.stage(), logRow.issueType(),
+                logRow.description(), logRow.recordsAffected(), logRow.sampleDetailsJson()
+            },
+            new int[]{Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.INTEGER, Types.VARCHAR}
         );
     }
 
@@ -208,7 +347,7 @@ public class DatasetPersistenceService {
                 filePerTable = String.valueOf(jdbc.queryForObject("SELECT @@innodb_file_per_table", String.class));
             } catch (Exception ignored) {}
 
-            if ("1".equals(filePerTable) || "ON".equalsIgnoreCase(filePerTable)) {
+            if (!isTiDbEngine() && ("1".equals(filePerTable) || "ON".equalsIgnoreCase(filePerTable))) {
                 for (String tbl : List.of("orders", "refunds", "experiment_assignments", "customers")) {
                     try {
                         Map<String, Object> meta = jdbc.queryForMap("""
@@ -238,6 +377,115 @@ public class DatasetPersistenceService {
     }
 
     /**
+     * Safely compresses existing non-empty InnoDB tables to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4
+     * after verifying MySQL support, explicit backup confirmation, and temporary ALTER TABLE headroom.
+     * Never drops or truncates tables and preserves all rows, FKs, indexes, and analytical queries.
+     */
+    public CompressionMigrationReport convertPopulatedTablesToKeyBlockSize4(
+        double volumeLimitMb,
+        boolean backupConfirmed
+    ) {
+        if (!backupConfirmed) {
+            throw new IllegalArgumentException(
+                "Explicit backup confirmation (backupConfirmed=true) is required before converting non-empty tables."
+            );
+        }
+
+        Map<String, Object> beforeSnap = inspectStorageSnapshot();
+        if (!Boolean.TRUE.equals(beforeSnap.get("available"))) {
+            throw new IllegalStateException("MySQL storage metadata is unavailable on the current database connection.");
+        }
+
+        boolean supported = toBoolean(beforeSnap.get("compressionKeyBlock4Supported"));
+        if (!supported) {
+            throw new IllegalStateException(String.format(
+                "MySQL does not support ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 here (innodb_file_per_table=%s, innodb_page_size=%s; requires ON and 16384).",
+                beforeSnap.get("innodbFilePerTable"), beforeSnap.get("innodbPageSize")
+            ));
+        }
+
+        double beforePhysicalMb = toDecimal(beforeSnap.get("physicalTablespaceMb")).doubleValue();
+        double systemTablespaceMb = toDecimal(beforeSnap.get("systemTablespaceMb")).doubleValue();
+        double existingBinlogMb = toDecimal(beforeSnap.get("existingBinlogMb")).doubleValue();
+        double baseMySqlOverheadMb = Math.max(130.0, systemTablespaceMb + 100.0);
+
+        List<String> convertedTables = new ArrayList<>();
+        List<String> skippedTables = new ArrayList<>();
+
+        // Drop any redundant secondary indexes first (metadata-only, saves extra copy space)
+        StorageOptimizationResult idxOpt = optimizeSchemaForStorageWithoutDataLoss();
+
+        // Convert smallest -> largest so smaller tables free space before orders rebuilds
+        List<String> candidates = List.of("refunds", "experiment_assignments", "customers", "orders");
+        for (String tbl : candidates) {
+            Map<String, Object> meta = jdbc.queryForMap("""
+                SELECT ROW_FORMAT AS rowFormat,
+                       CREATE_OPTIONS AS createOptions,
+                       ROUND((DATA_LENGTH + INDEX_LENGTH) / 1048576, 2) AS logicalMb
+                FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+            """, tbl);
+
+            String rowFmt = String.valueOf(meta.getOrDefault("rowFormat", ""));
+            String opts = String.valueOf(meta.getOrDefault("createOptions", "")).toUpperCase(Locale.ROOT);
+            boolean alreadyK4 = "Compressed".equalsIgnoreCase(rowFmt) && opts.contains("KEY_BLOCK_SIZE=4");
+            if (alreadyK4) {
+                skippedTables.add(tbl + " (already KEY_BLOCK_SIZE=4)");
+                continue;
+            }
+
+            if (volumeLimitMb > 0) {
+                Map<String, Object> curSnap = inspectStorageSnapshot();
+                double curDbMb = toDecimal(curSnap.get("physicalTablespaceMb")).doubleValue() > 0
+                    ? toDecimal(curSnap.get("physicalTablespaceMb")).doubleValue()
+                    : toDecimal(curSnap.get("totalAllocatedMb")).doubleValue();
+                double tempRebuildCopyMb = "orders".equals(tbl) ? 40.0 : 4.0;
+                double estAlterPeakMb = round2(baseMySqlOverheadMb + existingBinlogMb + curDbMb + tempRebuildCopyMb);
+                if (estAlterPeakMb > volumeLimitMb) {
+                    throw new DatabaseStorageFullException(String.format(
+                        "Cannot safely run ALTER TABLE %s ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 within %.0f MB limit: " +
+                        "estAlterPeak=%.1f MB (baseMySQL=%.1f MB, binlogs=%.1f MB, currentDB=%.1f MB, tempCopy=%.1f MB). " +
+                        "Existing data was preserved untouched. Purge binary logs (PURGE BINARY LOGS BEFORE NOW()) or free disk space first.",
+                        tbl, volumeLimitMb, estAlterPeakMb, baseMySqlOverheadMb, existingBinlogMb, curDbMb, tempRebuildCopyMb
+                    ), null);
+                }
+            }
+
+            try {
+                jdbc.execute("ALTER TABLE " + tbl + " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4");
+                convertedTables.add(tbl);
+            } catch (Exception ex) {
+                if (DatabaseStorageFullException.isStorageFullError(ex)) {
+                    throw new DatabaseStorageFullException(
+                        "MySQL ran out of storage during ALTER TABLE " + tbl + " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4. Original table data remains intact.",
+                        ex
+                    );
+                }
+                throw ex;
+            }
+        }
+
+        if (!convertedTables.isEmpty() || !idxOpt.droppedRedundantIndexes().isEmpty()) {
+            try {
+                jdbc.execute("ANALYZE TABLE orders, customers, experiment_assignments, refunds");
+            } catch (Exception ignored) {}
+        }
+
+        Map<String, Object> afterSnap = inspectStorageSnapshot();
+        double afterPhysicalMb = toDecimal(afterSnap.get("physicalTablespaceMb")).doubleValue();
+        StorageBudgetReport budget = assessPreImportStorageBudget(325642, 10005, 42000, volumeLimitMb);
+
+        String message = String.format(
+            "Compression migration completed: converted=%s, skipped=%s; physical tablespace %.2f MB -> %.2f MB. %s",
+            convertedTables, skippedTables, beforePhysicalMb, afterPhysicalMb, budget.summary()
+        );
+        return new CompressionMigrationReport(
+            true, true, convertedTables, skippedTables,
+            round2(beforePhysicalMb), round2(afterPhysicalMb), budget, message
+        );
+    }
+
+    /**
      * Checks live MySQL storage metadata and estimates whether the full dataset import
      * can safely fit within the configured volume limit (e.g., 500 MB Railway free tier).
      */
@@ -256,6 +504,25 @@ public class DatasetPersistenceService {
         }
 
         String ordersRowFormat = String.valueOf(snap.getOrDefault("ordersRowFormat", "Dynamic"));
+        boolean isTiDb = toBoolean(snap.get("isTiDb"));
+        double effectiveLimitMb = (isTiDb && volumeLimitMb == 500.0) ? 5120.0 : volumeLimitMb;
+        if (isTiDb) {
+            double currentDbMb = toDecimal(snap.get("totalAllocatedMb")).doubleValue();
+            double estFinalDbMb = round2(Math.max(1.0, incomingOrderRows * 0.00018)
+                + Math.max(1.0, incomingCustomerRows * 0.00018 + incomingRefundRows * 0.00015));
+            double estTotalMb = round2(Math.max(currentDbMb, estFinalDbMb));
+            boolean fits = effectiveLimitMb <= 0 || estTotalMb <= effectiveLimitMb;
+            String msg = String.format(
+                "TiDB Cloud budget check %s: distributed TiKV storage estDB=%.1f MB vs %.0f MB limit (chunked <10MB transactions active).",
+                fits ? "OK" : "EXCEEDED", estTotalMb, effectiveLimitMb
+            );
+            return new StorageBudgetReport(
+                true, fits, effectiveLimitMb, round2(currentDbMb), estFinalDbMb, 0.0, 0.0,
+                estTotalMb, "TiKV", toInt(snap.get("ordersSecondaryIndexCount"), 5),
+                toInt(snap.get("redundantOrdersIndexCount"), 0), msg
+            );
+        }
+
         boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
         int keyBlockSize = toInt(snap.get("ordersKeyBlockSize"), compressed ? 8 : 0);
         boolean k4 = compressed && keyBlockSize == 4;
@@ -410,6 +677,21 @@ public class DatasetPersistenceService {
                 innodbFilePerTable = "1".equals(innodbFilePerTable) || "ON".equalsIgnoreCase(innodbFilePerTable) ? "ON" : innodbFilePerTable;
             } catch (Exception ignored) {}
 
+            String mysqlVersion = "UNKNOWN";
+            long innodbPageSize = 0L;
+            String innodbStrictMode = "UNKNOWN";
+            try {
+                mysqlVersion = String.valueOf(jdbc.queryForObject("SELECT VERSION()", String.class));
+                Long ps = jdbc.queryForObject("SELECT @@innodb_page_size", Long.class);
+                if (ps != null) innodbPageSize = ps;
+                String sm = String.valueOf(jdbc.queryForObject("SELECT @@innodb_strict_mode", String.class));
+                innodbStrictMode = "1".equals(sm) || "ON".equalsIgnoreCase(sm) ? "ON" : sm;
+            } catch (Exception ignored) {}
+            boolean isTiDb = mysqlVersion != null && mysqlVersion.toLowerCase(Locale.ROOT).contains("tidb");
+            boolean compressionKeyBlock4Supported = !isTiDb
+                && "ON".equalsIgnoreCase(innodbFilePerTable)
+                && innodbPageSize == 16384L;
+
             int ordersSecondaryIndexCount = 0;
             List<String> redundantPresent = new ArrayList<>();
             try {
@@ -494,8 +776,13 @@ public class DatasetPersistenceService {
             out.put("ordersPhysicalMb", ordersPhysicalMb.setScale(2, RoundingMode.HALF_UP));
             out.put("systemTablespaceMb", systemTablespaceMb.setScale(2, RoundingMode.HALF_UP));
             out.put("existingBinlogMb", existingBinlogMb);
+            out.put("mysqlVersion", mysqlVersion);
+            out.put("isTiDb", isTiDb);
             out.put("innodbFilePerTable", innodbFilePerTable);
-            out.put("fits500MbWithCompression", compressed && redundantPresent.isEmpty());
+            out.put("innodbPageSize", innodbPageSize);
+            out.put("innodbStrictMode", innodbStrictMode);
+            out.put("compressionKeyBlock4Supported", compressionKeyBlock4Supported);
+            out.put("fits500MbWithCompression", isTiDb || (compressed && ordersKeyBlockSize == 4 && redundantPresent.isEmpty()));
             out.put("estimatedCompressedCleanPeakMb", round2(estCompressedPeakMb));
             out.put("tables", tables);
         } catch (Exception ex) {
@@ -540,6 +827,17 @@ public class DatasetPersistenceService {
         int ordersSecondaryIndexes,
         int redundantIndexesRemaining,
         String summary
+    ) {}
+
+    public record CompressionMigrationReport(
+        boolean compressionSupported,
+        boolean backupConfirmed,
+        List<String> convertedTables,
+        List<String> skippedTables,
+        double beforePhysicalMb,
+        double afterPhysicalMb,
+        StorageBudgetReport recalculatedBudget,
+        String message
     ) {}
 
     public record AuditLogRow(

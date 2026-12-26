@@ -223,4 +223,44 @@ class DataIngestionControllerTest {
         assertEquals(1, svc.dirImports.get());
         assertEquals(initiallyMissingDir.toAbsolutePath().normalize(), svc.lastImportedDir.get());
     }
+
+    @Test
+    void storageCheckAndOptimizeStorageEndpointsWorkAndEnforceAdminKey() throws Exception {
+        StubImportService svc = new StubImportService() {
+            @Override
+            public Map<String, Object> inspectStorageAndBudget() {
+                return Map.of("allowImport", true, "volumeLimitMb", 500.0);
+            }
+
+            @Override
+            public com.zippto.analytics.service.DatasetPersistenceService.CompressionMigrationReport optimizeStorageWithBackupConfirmation(boolean backupConfirmed) {
+                if (!backupConfirmed) {
+                    throw new IllegalArgumentException("Backup confirmation required");
+                }
+                return new com.zippto.analytics.service.DatasetPersistenceService.CompressionMigrationReport(
+                    true, true, java.util.List.of("orders"), java.util.List.of(), 72.04, 50.04, null, "Compressed cleanly"
+                );
+            }
+        };
+        MockMvc mvc = buildMvc(svc, "secret-123");
+
+        mvc.perform(get("/api/data/storage-check"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.allowImport").value(true));
+
+        mvc.perform(post("/api/data/optimize-storage?confirm=true&backupConfirmed=true")
+                .header("X-Zippto-Confirm", "true"))
+            .andExpect(status().isForbidden());
+
+        mvc.perform(post("/api/data/optimize-storage?confirm=true&backupConfirmed=false")
+                .header("X-Zippto-Confirm", "true")
+                .header("X-Admin-Key", "secret-123"))
+            .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/data/optimize-storage?confirm=true&backupConfirmed=true")
+                .header("X-Zippto-Confirm", "true")
+                .header("X-Admin-Key", "secret-123"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.afterPhysicalMb").value(50.04));
+    }
 }
