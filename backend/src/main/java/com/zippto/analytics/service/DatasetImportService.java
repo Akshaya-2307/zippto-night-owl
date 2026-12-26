@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zippto.analytics.cleaning.DataCleaningRules;
 import com.zippto.analytics.entity.ImportRunEntity;
+import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.repository.ImportRunRepository;
 import com.zippto.analytics.service.DatasetPersistenceService.AuditLogRow;
 import com.zippto.analytics.service.DatasetPersistenceService.BatchWriter;
@@ -220,7 +221,14 @@ public class DatasetImportService {
                 runId, summary, storeNightRows.size(), nightsCovered, storeMeta.nightEnabledStores().size()
             );
 
-            // 4. Atomically stream all CSV files in 1,000-row batches inside one rollback-safe transaction
+            // 4. Atomically stream all CSV files in 500-row batches inside one rollback-safe transaction
+            Map<String, Object> preStorage = persistenceService.inspectStorageSnapshot();
+            if (Boolean.TRUE.equals(preStorage.get("available"))) {
+                log.info("Dataset import {} pre-persistence MySQL storage: allocated={}MB, free={}MB, ordersTotal={}MB (data={}MB, index={}MB)",
+                    runId, preStorage.get("totalAllocatedMb"), preStorage.get("totalFreeMb"),
+                    preStorage.get("ordersTotalMb"), preStorage.get("ordersDataMb"), preStorage.get("ordersIndexMb"));
+            }
+
             progressPct.set(65);
             currentStage.set("PERSISTING_TRANSACTIONALLY");
 
@@ -300,6 +308,16 @@ public class DatasetImportService {
             throw oom;
         } catch (Exception ex) {
             log.error("Dataset import {} failed", runId, ex);
+            if (DatabaseStorageFullException.isStorageFullError(ex)) {
+                String storageMsg = String.format(
+                    "MySQL storage limit reached (Error 1114: table 'orders' is full) at %d%% progress (%s). " +
+                    "The transaction rolled back safely with zero duplicate records and existing production data preserved. " +
+                    "Resize the Railway MySQL volume to at least 2 GB (Settings -> Volumes) and/or purge old binary logs before retrying.",
+                    progressPct.get(), currentStage.get()
+                );
+                markFailed(run, storageMsg);
+                throw new DatabaseStorageFullException(storageMsg, ex);
+            }
             markFailed(run, "Import failed without modifying production dataset: " + ex.getMessage());
             throw new IllegalStateException("Dataset import failed: " + ex.getMessage(), ex);
         } finally {
@@ -313,7 +331,11 @@ public class DatasetImportService {
         run.setStatus("FAILED");
         run.setCompletedAt(LocalDateTime.now());
         run.setMessage(message);
-        importRunRepo.save(run);
+        try {
+            importRunRepo.save(run);
+        } catch (Exception saveEx) {
+            log.warn("Could not persist FAILED import run status to MySQL (storage may be full): {}", saveEx.getMessage());
+        }
     }
 
     private void validateDirectoryAndFiles(Path dir) {
@@ -918,7 +940,7 @@ public class DatasetImportService {
 
                 processed++;
                 if (orderBatch.size() >= BATCH_SIZE) {
-                    writer.writeBatch(orderSql, orderBatch);
+                    writer.writeBatch(orderSql, orderBatch, DatasetPersistenceService.ORDERS_SQL_TYPES);
                     orderBatch.clear();
                     progressPct.set(Math.min(90, 70 + (processed / 18000)));
                 }
@@ -926,7 +948,7 @@ public class DatasetImportService {
         }
 
         if (!orderBatch.isEmpty()) {
-            writer.writeBatch(orderSql, orderBatch);
+            writer.writeBatch(orderSql, orderBatch, DatasetPersistenceService.ORDERS_SQL_TYPES);
             orderBatch.clear();
         }
     }

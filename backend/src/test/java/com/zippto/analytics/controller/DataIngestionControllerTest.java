@@ -1,6 +1,7 @@
 package com.zippto.analytics.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.exception.GlobalExceptionHandler;
 import com.zippto.analytics.service.DatasetImportService;
 import org.junit.jupiter.api.Test;
@@ -140,5 +141,31 @@ class DataIngestionControllerTest {
             .andExpect(status().isCreated())
             .andExpect(jsonPath("$.status").value("COMPLETED"));
         assertEquals(1, svc.pathImports.get());
+    }
+
+    @Test
+    void uploadZipReturns507WhenDatabaseStorageFull() throws Exception {
+        DatasetImportService failingSvc = new DatasetImportService(null, null, new ObjectMapper()) {
+            @Override
+            public Map<String, Object> importFromDirectory(Path dir) {
+                throw new DatabaseStorageFullException(
+                    "MySQL storage limit reached (Error 1114: table 'orders' is full) at 83% progress.",
+                    new RuntimeException("simulated 1114")
+                );
+            }
+        };
+        MockMvc mvc = buildMvc(failingSvc, "secret-123");
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "dataset.zip", "application/zip", createDummyZip()
+        );
+
+        mvc.perform(multipart("/api/data/upload")
+                .file(file)
+                .param("confirm", "true")
+                .header("X-Zippto-Confirm", "true")
+                .header("X-Admin-Key", "secret-123"))
+            .andExpect(status().isInsufficientStorage())
+            .andExpect(jsonPath("$.error").value("STORAGE_FULL"))
+            .andExpect(jsonPath("$.message").value(containsString("Error 1114")));
     }
 }

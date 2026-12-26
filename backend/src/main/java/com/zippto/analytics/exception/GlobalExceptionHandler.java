@@ -61,9 +61,19 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", "Uploaded file exceeds the 200 MB limit.");
     }
 
+    @ExceptionHandler(DatabaseStorageFullException.class)
+    public ResponseEntity<Map<String, Object>> handleStorageFull(DatabaseStorageFullException ex) {
+        log.error("Database storage capacity exhausted", ex);
+        return build(HttpStatus.INSUFFICIENT_STORAGE, "STORAGE_FULL", ex.getMessage());
+    }
+
     @ExceptionHandler(DataAccessException.class)
     public ResponseEntity<Map<String, Object>> handleDatabaseError(DataAccessException ex) {
         log.error("Database exception intercepted", ex);
+        if (DatabaseStorageFullException.isStorageFullError(ex)) {
+            return build(HttpStatus.INSUFFICIENT_STORAGE, "STORAGE_FULL",
+                "MySQL storage capacity reached (Error 1114: table is full). Expand the MySQL volume to at least 2 GB and purge old binary logs before retrying.");
+        }
         return build(HttpStatus.INTERNAL_SERVER_ERROR, "DATABASE_ERROR",
             "A database error occurred while executing the analytics query.");
     }

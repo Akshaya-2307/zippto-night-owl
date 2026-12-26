@@ -11,11 +11,18 @@ public class DataQualityService {
 
     private final JdbcTemplate jdbc;
     private final DatasetImportService importService;
+    private final DatasetPersistenceService persistenceService;
     private final ObjectMapper objectMapper;
 
-    public DataQualityService(JdbcTemplate jdbc, DatasetImportService importService, ObjectMapper objectMapper) {
+    public DataQualityService(
+        JdbcTemplate jdbc,
+        DatasetImportService importService,
+        DatasetPersistenceService persistenceService,
+        ObjectMapper objectMapper
+    ) {
         this.jdbc = jdbc;
         this.importService = importService;
+        this.persistenceService = persistenceService;
         this.objectMapper = objectMapper;
     }
 
@@ -56,6 +63,7 @@ public class DataQualityService {
             GROUP BY source_system, was_utc
         """);
         out.put("sourceSystemBreakdown", srcBreakdown);
+        out.put("storageDiagnostics", persistenceService.inspectStorageSnapshot());
 
         return out;
     }
