@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS customers (
     city        VARCHAR(32) NOT NULL,
     signup_date DATE        NOT NULL,
     PRIMARY KEY (customer_id)
-) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
 -- 2. Stores dimension (28 rows: 7 per city, 4 night-enabled per city)
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS experiment_assignments (
     PRIMARY KEY (customer_id),
     CONSTRAINT fk_exp_customer FOREIGN KEY (customer_id) REFERENCES customers (customer_id),
     CONSTRAINT chk_exp_group CHECK (experiment_group IN ('free_delivery', 'control'))
-) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
 -- 6. Rider cost per order by IST hour (0-23)
@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS orders (
     CONSTRAINT chk_orders_status  CHECK (status IN ('DELIVERED', 'CANCELLED')),
     CONSTRAINT chk_orders_hour    CHECK (order_hour <= 23),
     CONSTRAINT chk_orders_gmv     CHECK (gmv >= 0)
-) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
 -- 9. Refunds (normalized from negative REFUNDED rows, linked to parent order)
@@ -149,7 +149,7 @@ CREATE TABLE IF NOT EXISTS refunds (
     UNIQUE KEY uq_refunds_order_id (order_id),
     CONSTRAINT fk_refunds_order  FOREIGN KEY (order_id) REFERENCES orders (order_id),
     CONSTRAINT chk_refund_amount CHECK (refund_amount > 0)
-) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------------------------------------------------------
 -- 10. Store-Night operating costs (complete calendar grid: 16 stores x 56 nights = 896 rows)

@@ -211,18 +211,26 @@ public class DatasetPersistenceService {
             if ("1".equals(filePerTable) || "ON".equalsIgnoreCase(filePerTable)) {
                 for (String tbl : List.of("orders", "refunds", "experiment_assignments", "customers")) {
                     try {
-                        String rowFmt = jdbc.queryForObject("""
-                            SELECT ROW_FORMAT
+                        Map<String, Object> meta = jdbc.queryForMap("""
+                            SELECT ROW_FORMAT AS rowFormat, CREATE_OPTIONS AS createOptions
                             FROM information_schema.TABLES
                             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-                        """, String.class, tbl);
+                        """, tbl);
+                        String rowFmt = String.valueOf(meta.getOrDefault("rowFormat", ""));
+                        String opts = String.valueOf(meta.getOrDefault("createOptions", "")).toUpperCase(Locale.ROOT);
                         Integer hasRows = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM " + tbl + " LIMIT 1)", Integer.class);
-                        if (!"Compressed".equalsIgnoreCase(rowFmt) && (hasRows == null || hasRows == 0)) {
-                            jdbc.execute("ALTER TABLE " + tbl + " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8");
+                        boolean isK4 = "Compressed".equalsIgnoreCase(rowFmt) && opts.contains("KEY_BLOCK_SIZE=4");
+                        if (!isK4 && (hasRows == null || hasRows == 0)) {
+                            jdbc.execute("ALTER TABLE " + tbl + " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4");
                             compressedTables.add(tbl);
                         }
                     } catch (Exception ignored) {}
                 }
+            }
+            if (!droppedIndexes.isEmpty() || !compressedTables.isEmpty()) {
+                try {
+                    jdbc.execute("ANALYZE TABLE orders, customers, experiment_assignments, refunds");
+                } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {}
 
@@ -249,6 +257,8 @@ public class DatasetPersistenceService {
 
         String ordersRowFormat = String.valueOf(snap.getOrDefault("ordersRowFormat", "Dynamic"));
         boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
+        int keyBlockSize = toInt(snap.get("ordersKeyBlockSize"), compressed ? 8 : 0);
+        boolean k4 = compressed && keyBlockSize == 4;
         int secondaryIndexes = toInt(snap.get("ordersSecondaryIndexCount"), compressed ? 5 : 10);
         boolean ordersHasExistingData = toBoolean(snap.get("ordersHasRows"));
         double logicalDbMb = toDecimal(snap.get("totalAllocatedMb")).doubleValue()
@@ -264,14 +274,23 @@ public class DatasetPersistenceService {
         // MySQL 8 base runtime on Linux: ~29 MB mysql system DB + ~100 MB redo logs if FILES gives partial count
         double baseMySqlOverheadMb = Math.max(130.0, systemTablespaceMb + 100.0);
 
-        // Empirically calibrated on migrated MySQL 8 (orders = 56 MB physical/5 idx compressed vs 248 MB dynamic/10 idx)
+        // Empirically calibrated on migrated MySQL 8:
+        //   KEY_BLOCK_SIZE=4 -> orders = 40.00 MB physical (.ibd)
+        //   KEY_BLOCK_SIZE=8 -> orders = 56.00 MB physical (.ibd)
+        //   Dynamic (10 idx) -> orders = 248.00 MB physical (.ibd)
         double indexFactor = Math.max(0.65, secondaryIndexes / (compressed ? 5.0 : 10.0));
-        double estOrdersMb = compressed
-            ? Math.max(1.0, (incomingOrderRows * 0.000172) * indexFactor)
-            : Math.max(1.0, (incomingOrderRows * 0.000731) * indexFactor);
-        double estOtherTablesMb = compressed
-            ? Math.max(1.0, (incomingCustomerRows * 0.00026) + (incomingRefundRows * 0.00015) + 1.0)
-            : Math.max(2.0, (incomingCustomerRows * 0.00020) + (incomingRefundRows * 0.00019) + 0.5);
+        double estOrdersMb;
+        double estOtherTablesMb;
+        if (k4) {
+            estOrdersMb = Math.max(1.0, (incomingOrderRows * 0.000123) * indexFactor);
+            estOtherTablesMb = Math.max(1.0, (incomingCustomerRows * 0.00017) + (incomingRefundRows * 0.00020) + 1.0);
+        } else if (compressed) {
+            estOrdersMb = Math.max(1.0, (incomingOrderRows * 0.000172) * indexFactor);
+            estOtherTablesMb = Math.max(1.0, (incomingCustomerRows * 0.00026) + (incomingRefundRows * 0.00015) + 1.0);
+        } else {
+            estOrdersMb = Math.max(1.0, (incomingOrderRows * 0.000731) * indexFactor);
+            estOtherTablesMb = Math.max(2.0, (incomingCustomerRows * 0.00020) + (incomingRefundRows * 0.00019) + 0.5);
+        }
         double estimatedFinalDbMb = round2(estOrdersMb + estOtherTablesMb);
 
         // Existing .ibd allocations remain on disk across transactional DELETE+INSERT; peak uses max(current, incoming)
@@ -282,18 +301,19 @@ public class DatasetPersistenceService {
         double estimatedTotalPeakMb = round2(baseMySqlOverheadMb + existingBinlogMb + peakTableFootprintMb + estimatedImportBurstMb);
 
         boolean fitsWithinLimit = volumeLimitMb <= 0 || estimatedTotalPeakMb <= volumeLimitMb;
+        String formatLabel = k4 ? "Compressed(k=4)" : ordersRowFormat;
         String summary;
         if (fitsWithinLimit) {
             summary = String.format(
                 "Pre-import MySQL budget check OK: orders=%s (%d indexes), estFinalDB=%.1f MB, estImportBurst=%.1f MB, base+binlog=%.1f MB -> estPeak=%.1f MB%s.",
-                ordersRowFormat, secondaryIndexes, estimatedFinalDbMb, estimatedImportBurstMb,
+                formatLabel, secondaryIndexes, estimatedFinalDbMb, estimatedImportBurstMb,
                 baseMySqlOverheadMb + existingBinlogMb, estimatedTotalPeakMb,
                 volumeLimitMb > 0 ? String.format(" (limit %.0f MB)", volumeLimitMb) : ""
             );
         } else {
             List<String> actions = new ArrayList<>();
-            if (!compressed) {
-                actions.add("convert non-empty tables to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8");
+            if (!k4) {
+                actions.add("convert non-empty tables to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4 (saves ~16 MB on orders.ibd and ~32 MB re-import burst vs KEY_BLOCK_SIZE=8)");
             }
             if (secondaryIndexes > 5) {
                 actions.add("drop redundant secondary indexes on orders");
@@ -311,7 +331,7 @@ public class DatasetPersistenceService {
                 "Insufficient MySQL storage budget before import: estPeak=%.1f MB exceeds %.0f MB limit " +
                 "(orders=%s/%d indexes est %.1f MB, currentDB=%.1f MB, baseMySQL=%.1f MB, binlogs=%.1f MB, txBurst=%.1f MB). " +
                 "Existing data was NOT modified. Required actions: %s.",
-                estimatedTotalPeakMb, volumeLimitMb, ordersRowFormat, secondaryIndexes,
+                estimatedTotalPeakMb, volumeLimitMb, formatLabel, secondaryIndexes,
                 estimatedFinalDbMb, currentDbMb, baseMySqlOverheadMb, existingBinlogMb,
                 estimatedImportBurstMb, String.join("; ", actions)
             );
@@ -344,6 +364,7 @@ public class DatasetPersistenceService {
                 SELECT TABLE_NAME AS tableName,
                        ENGINE AS engine,
                        ROW_FORMAT AS rowFormat,
+                       CREATE_OPTIONS AS createOptions,
                        TABLE_ROWS AS approxRows,
                        ROUND(DATA_LENGTH / 1048576, 2) AS dataMb,
                        ROUND(INDEX_LENGTH / 1048576, 2) AS indexMb,
@@ -362,6 +383,7 @@ public class DatasetPersistenceService {
             BigDecimal ordersFree = BigDecimal.ZERO;
             String ordersRowFormat = "Dynamic";
             String ordersEngine = "InnoDB";
+            int ordersKeyBlockSize = 0;
 
             for (Map<String, Object> row : tables) {
                 BigDecimal d = toDecimal(row.get("dataMb"));
@@ -376,6 +398,9 @@ public class DatasetPersistenceService {
                     ordersFree = f;
                     ordersRowFormat = String.valueOf(row.get("rowFormat"));
                     ordersEngine = String.valueOf(row.get("engine"));
+                    String opts = String.valueOf(row.getOrDefault("createOptions", "")).toUpperCase(Locale.ROOT);
+                    if (opts.contains("KEY_BLOCK_SIZE=4")) ordersKeyBlockSize = 4;
+                    else if (opts.contains("KEY_BLOCK_SIZE=8")) ordersKeyBlockSize = 8;
                 }
             }
 
@@ -447,7 +472,7 @@ public class DatasetPersistenceService {
             } catch (Exception ignored) {}
 
             boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
-            double estCompressedPeakMb = 130.0 + 72.0 + 56.0; // base + compressed DB + insert burst
+            double estCompressedPeakMb = 130.0 + 50.0 + 38.0; // base + KEY_BLOCK_SIZE=4 DB + clean insert burst
 
             out.put("available", true);
             out.put("totalDataMb", totalData.setScale(2, RoundingMode.HALF_UP));
@@ -457,6 +482,7 @@ public class DatasetPersistenceService {
             out.put("physicalTablespaceMb", physicalTablespaceMb.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersEngine", ordersEngine);
             out.put("ordersRowFormat", ordersRowFormat);
+            out.put("ordersKeyBlockSize", ordersKeyBlockSize);
             out.put("ordersHasRows", ordersHasRows);
             out.put("ordersSecondaryIndexCount", ordersSecondaryIndexCount);
             out.put("redundantOrdersIndexCount", redundantPresent.size());

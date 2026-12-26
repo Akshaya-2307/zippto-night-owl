@@ -310,6 +310,51 @@ class DatasetStorageAndRetryTest {
     }
 
     @Test
+    void keyBlockSize4DropsPopulatedReimportPeakSafelyBelow500Mb() {
+        // Simulates the 512.9 MB Railway scenario at KEY_BLOCK_SIZE=8 vs KEY_BLOCK_SIZE=4
+        DatasetPersistenceService k8Svc = new DatasetPersistenceService(new JdbcTemplate()) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.ofEntries(
+                    Map.entry("available", true),
+                    Map.entry("ordersRowFormat", "Compressed"),
+                    Map.entry("ordersKeyBlockSize", 8),
+                    Map.entry("ordersSecondaryIndexCount", 5),
+                    Map.entry("ordersHasRows", true),
+                    Map.entry("physicalTablespaceMb", new BigDecimal("72.04")),
+                    Map.entry("ordersPhysicalMb", new BigDecimal("56.00")),
+                    Map.entry("systemTablespaceMb", new BigDecimal("190.00")),
+                    Map.entry("existingBinlogMb", new BigDecimal("35.00")),
+                    Map.entry("redundantOrdersIndexCount", 0)
+                );
+            }
+        };
+        var k8Report = k8Svc.assessPreImportStorageBudget(325642, 10005, 42000, 500.0);
+        assertFalse(k8Report.fitsWithinLimit(), "KEY_BLOCK_SIZE=8 re-import with 35MB binlog & 190MB sys exceeds 500 MB");
+
+        DatasetPersistenceService k4Svc = new DatasetPersistenceService(new JdbcTemplate()) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.ofEntries(
+                    Map.entry("available", true),
+                    Map.entry("ordersRowFormat", "Compressed"),
+                    Map.entry("ordersKeyBlockSize", 4),
+                    Map.entry("ordersSecondaryIndexCount", 5),
+                    Map.entry("ordersHasRows", true),
+                    Map.entry("physicalTablespaceMb", new BigDecimal("50.04")),
+                    Map.entry("ordersPhysicalMb", new BigDecimal("40.00")),
+                    Map.entry("systemTablespaceMb", new BigDecimal("190.00")),
+                    Map.entry("existingBinlogMb", new BigDecimal("35.00")),
+                    Map.entry("redundantOrdersIndexCount", 0)
+                );
+            }
+        };
+        var k4Report = k4Svc.assessPreImportStorageBudget(325642, 10005, 42000, 500.0);
+        assertTrue(k4Report.fitsWithinLimit(), "KEY_BLOCK_SIZE=4 must bring the same re-import safely under 500 MB");
+        assertTrue(k4Report.estimatedTotalPeakMb() < 470.0);
+    }
+
+    @Test
     void storageBudgetRejectsBeforeImportWhenUncompressedDynamicExceeds500Mb(@TempDir Path tempRoot) throws Exception {
         writeMinimalDataset(tempRoot);
 
@@ -400,8 +445,8 @@ class DatasetStorageAndRetryTest {
             }
 
             @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) throws DataAccessException {
-                return requiredType.cast("Dynamic");
+            public Map<String, Object> queryForMap(String sql, Object... args) throws DataAccessException {
+                return Map.of("rowFormat", "Dynamic", "createOptions", "");
             }
 
             @Override

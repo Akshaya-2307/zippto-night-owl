@@ -48,11 +48,11 @@ CALL zippto_drop_index_if_exists('orders', 'idx_orders_city_post_status_night');
 CALL zippto_drop_index_if_exists('orders', 'idx_orders_status_date');
 DROP PROCEDURE IF EXISTS zippto_drop_index_if_exists;
 
--- 4. Convert non-empty tables incrementally (smallest first) to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8
-ALTER TABLE refunds                ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
-ALTER TABLE experiment_assignments ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
-ALTER TABLE customers              ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
-ALTER TABLE orders                 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;
+-- 4. Convert non-empty tables incrementally (smallest first) to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4
+ALTER TABLE refunds                ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
+ALTER TABLE experiment_assignments ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
+ALTER TABLE customers              ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
+ALTER TABLE orders                 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=4;
 
 -- 5. Refresh statistics and verify final sizes & row counts
 ANALYZE TABLE orders, customers, experiment_assignments, refunds;
