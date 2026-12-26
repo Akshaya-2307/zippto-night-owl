@@ -5,6 +5,7 @@ import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.exception.GlobalExceptionHandler;
 import com.zippto.analytics.service.DatasetImportService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
@@ -12,15 +13,17 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -29,20 +32,36 @@ class DataIngestionControllerTest {
     private static class StubImportService extends DatasetImportService {
         final AtomicInteger dirImports = new AtomicInteger();
         final AtomicInteger pathImports = new AtomicInteger();
+        final AtomicReference<Path> lastImportedDir = new AtomicReference<>();
 
         StubImportService() {
             super(null, null, new ObjectMapper());
+            try {
+                Path isolated = Files.createTempDirectory("zippto-test-dir-");
+                isolated.toFile().deleteOnExit();
+                ReflectionTestUtils.setField(this, "datasetDir", isolated.toString());
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        StubImportService(Path configuredDir) {
+            super(null, null, new ObjectMapper());
+            ReflectionTestUtils.setField(this, "datasetDir", configuredDir.toString());
         }
 
         @Override
         public Map<String, Object> importFromConfiguredDirectory() {
             dirImports.incrementAndGet();
+            Path dir = ensureDatasetDirectory();
+            lastImportedDir.set(dir);
             return Map.of("status", "COMPLETED", "cleanedDeliveredCount", 316981);
         }
 
         @Override
         public Map<String, Object> importFromDirectory(Path dir) {
             pathImports.incrementAndGet();
+            lastImportedDir.set(dir);
             return Map.of("status", "COMPLETED", "cleanedDeliveredCount", 316981);
         }
     }
@@ -144,7 +163,7 @@ class DataIngestionControllerTest {
     }
 
     @Test
-    void uploadZipReturns507WhenDatabaseStorageFull() throws Exception {
+    void uploadZipReturns507WhenDatabaseStorageFull(@TempDir Path tempDir) throws Exception {
         DatasetImportService failingSvc = new DatasetImportService(null, null, new ObjectMapper()) {
             @Override
             public Map<String, Object> importFromDirectory(Path dir) {
@@ -154,6 +173,7 @@ class DataIngestionControllerTest {
                 );
             }
         };
+        ReflectionTestUtils.setField(failingSvc, "datasetDir", tempDir.resolve("extracted").toString());
         MockMvc mvc = buildMvc(failingSvc, "secret-123");
         MockMultipartFile file = new MockMultipartFile(
             "file", "dataset.zip", "application/zip", createDummyZip()
@@ -167,5 +187,40 @@ class DataIngestionControllerTest {
             .andExpect(status().isInsufficientStorage())
             .andExpect(jsonPath("$.error").value("STORAGE_FULL"))
             .andExpect(jsonPath("$.message").value(containsString("Error 1114")));
+    }
+
+    @Test
+    void uploadZipCreatesMissingDirectoryExtractsToSharedLocationAndAllowsStagedImport(@TempDir Path tempRoot) throws Exception {
+        Path initiallyMissingDir = tempRoot.resolve("railway-volume/data/extracted");
+        assertFalse(Files.exists(initiallyMissingDir));
+
+        StubImportService svc = new StubImportService(initiallyMissingDir);
+        MockMvc mvc = buildMvc(svc, "secret-123");
+
+        MockMultipartFile file = new MockMultipartFile(
+            "file", "zippto_night_owl.zip", "application/zip", createDummyZip()
+        );
+
+        mvc.perform(multipart("/api/data/upload")
+                .file(file)
+                .param("confirm", "true")
+                .header("X-Zippto-Confirm", "true")
+                .header("X-Admin-Key", "secret-123"))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.status").value("COMPLETED"));
+
+        assertTrue(Files.isDirectory(initiallyMissingDir), "Missing dataset directory must be created automatically");
+        assertTrue(Files.isRegularFile(initiallyMissingDir.resolve("orders.csv")),
+            "ZIP contents must be extracted into the shared dataset directory");
+        assertEquals(initiallyMissingDir.toAbsolutePath().normalize(), svc.lastImportedDir.get());
+
+        // Subsequent staged import reads from the exact same directory
+        mvc.perform(post("/api/data/import?confirm=true")
+                .header("X-Zippto-Confirm", "true")
+                .header("X-Admin-Key", "secret-123"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("COMPLETED"));
+        assertEquals(1, svc.dirImports.get());
+        assertEquals(initiallyMissingDir.toAbsolutePath().normalize(), svc.lastImportedDir.get());
     }
 }

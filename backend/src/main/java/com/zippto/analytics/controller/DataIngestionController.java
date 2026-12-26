@@ -80,14 +80,19 @@ public class DataIngestionController {
             throw new IllegalArgumentException("Please upload a valid dataset ZIP archive (.zip).");
         }
 
-        Path tempDir = Files.createTempDirectory("zippto-upload-");
+        Path datasetDir = importService.ensureDatasetDirectory();
+        Path stagingDir = Files.createTempDirectory(datasetDir, ".zippto-staging-");
         try {
-            extractSafely(file.getInputStream(), tempDir);
-            Map<String, Object> result = importService.importFromDirectory(tempDir);
-            return ResponseEntity.status(HttpStatus.CREATED).body(result);
+            int extracted = extractSafely(file.getInputStream(), stagingDir);
+            if (extracted == 0) {
+                throw new IllegalArgumentException("Uploaded ZIP archive contained no supported dataset files (.csv, .json).");
+            }
+            syncStagingToDatasetDir(stagingDir, datasetDir);
         } finally {
-            deleteDirectoryQuietly(tempDir);
+            deleteDirectoryQuietly(stagingDir);
         }
+        Map<String, Object> result = importService.importFromDirectory(datasetDir);
+        return ResponseEntity.status(HttpStatus.CREATED).body(result);
     }
 
     @GetMapping("/import-status")
@@ -122,8 +127,9 @@ public class DataIngestionController {
         }
     }
 
-    private void extractSafely(InputStream is, Path tempDir) throws IOException {
+    private int extractSafely(InputStream is, Path tempDir) throws IOException {
         int entryCount = 0;
+        int extractedFiles = 0;
         long totalBytes = 0;
         byte[] buffer = new byte[8192];
 
@@ -173,8 +179,33 @@ public class DataIngestionController {
                         out.write(buffer, 0, len);
                     }
                 }
+                extractedFiles++;
                 zis.closeEntry();
             }
+        }
+        return extractedFiles;
+    }
+
+    private void syncStagingToDatasetDir(Path stagingDir, Path datasetDir) throws IOException {
+        try (var existing = Files.list(datasetDir)) {
+            existing.filter(Files::isRegularFile)
+                .filter(p -> {
+                    String lower = p.getFileName().toString().toLowerCase();
+                    return ALLOWED_EXTENSIONS.stream().anyMatch(lower::endsWith);
+                })
+                .forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+        }
+        try (var staged = Files.list(stagingDir)) {
+            staged.filter(Files::isRegularFile).forEach(src -> {
+                Path dest = datasetDir.resolve(src.getFileName().toString());
+                try {
+                    Files.move(src, dest, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException ex) {
+                    throw new IllegalStateException("Failed to move extracted file '" + src.getFileName() + "' into " + datasetDir, ex);
+                }
+            });
         }
     }
 

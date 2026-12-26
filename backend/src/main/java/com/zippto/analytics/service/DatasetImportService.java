@@ -8,6 +8,7 @@ import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.repository.ImportRunRepository;
 import com.zippto.analytics.service.DatasetPersistenceService.AuditLogRow;
 import com.zippto.analytics.service.DatasetPersistenceService.BatchWriter;
+import jakarta.annotation.PostConstruct;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
@@ -85,12 +86,50 @@ public class DatasetImportService {
         return running.get();
     }
 
+    @PostConstruct
+    void initDatasetDirectory() {
+        try {
+            Path dir = ensureDatasetDirectory();
+            log.info("Zippto dataset directory ready: {}", dir);
+        } catch (Exception ex) {
+            log.warn("Could not pre-create dataset directory at startup ({}): {}", getConfiguredDatasetPath(), ex.getMessage());
+        }
+    }
+
+    public Path getConfiguredDatasetPath() {
+        String configured = (datasetDir == null || datasetDir.isBlank()) ? "../../data/extracted" : datasetDir.trim();
+        return Path.of(configured).toAbsolutePath().normalize();
+    }
+
+    public Path ensureDatasetDirectory() {
+        Path dir = getConfiguredDatasetPath();
+        try {
+            Files.createDirectories(dir);
+            if (!Files.isDirectory(dir)) {
+                throw new IllegalStateException("Dataset path exists but is not a directory: " + dir);
+            }
+            Path probe = Files.createTempFile(dir, ".zippto-probe-", ".tmp");
+            Files.deleteIfExists(probe);
+        } catch (IOException ex) {
+            throw new IllegalStateException(
+                "Unable to create or write dataset directory '" + dir + "' (ZIPPTO_DATASET_DIR). " +
+                "Attach a writable Railway Volume (for example mounted at /data with ZIPPTO_DATASET_DIR=/data/extracted) " +
+                "or point ZIPPTO_DATASET_DIR to a writable path. Cause: " + ex.getMessage(),
+                ex
+            );
+        }
+        return dir;
+    }
+
     public Map<String, Object> getLatestStatus() {
         Map<String, Object> resp = new LinkedHashMap<>();
         boolean inProgress = running.get();
+        Path configuredDir = getConfiguredDatasetPath();
         resp.put("inProgress", inProgress);
         resp.put("progressPct", inProgress ? progressPct.get() : 100);
         resp.put("currentStage", inProgress ? currentStage.get() : "IDLE");
+        resp.put("datasetDir", configuredDir.toString());
+        resp.put("datasetDirExists", Files.isDirectory(configuredDir));
 
         Optional<ImportRunEntity> latest = importRunRepo.findTopByOrderByStartedAtDesc();
         if (latest.isPresent()) {
@@ -142,7 +181,7 @@ public class DatasetImportService {
     }
 
     public Map<String, Object> importFromConfiguredDirectory() {
-        return importFromDirectory(Path.of(datasetDir).toAbsolutePath().normalize());
+        return importFromDirectory(ensureDatasetDirectory());
     }
 
     public Map<String, Object> importFromDirectory(Path dir) {
@@ -339,8 +378,15 @@ public class DatasetImportService {
     }
 
     private void validateDirectoryAndFiles(Path dir) {
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException ex) {
+            throw new IllegalArgumentException(
+                "Dataset directory cannot be created or accessed: " + dir + " (" + ex.getMessage() + ")"
+            );
+        }
         if (!Files.isDirectory(dir)) {
-            throw new IllegalArgumentException("Dataset directory does not exist: " + dir);
+            throw new IllegalArgumentException("Dataset path is not a directory: " + dir);
         }
         List<String> missing = new ArrayList<>();
         for (String f : REQUIRED_FILES) {
@@ -350,7 +396,10 @@ public class DatasetImportService {
             }
         }
         if (!missing.isEmpty()) {
-            throw new IllegalArgumentException("Missing required dataset files: " + String.join(", ", missing));
+            throw new IllegalArgumentException(
+                "Missing required dataset files in '" + dir + "': " + String.join(", ", missing) +
+                ". Upload the dataset ZIP first or copy the extracted CSV/JSON files into ZIPPTO_DATASET_DIR."
+            );
         }
     }
 

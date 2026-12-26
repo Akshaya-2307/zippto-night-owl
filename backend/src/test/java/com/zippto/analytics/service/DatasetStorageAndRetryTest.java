@@ -1,6 +1,7 @@
 package com.zippto.analytics.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zippto.analytics.controller.DataIngestionController;
 import com.zippto.analytics.entity.ImportRunEntity;
 import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.repository.ImportRunRepository;
@@ -9,9 +10,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -19,7 +24,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -156,6 +164,123 @@ class DatasetStorageAndRetryTest {
         assertTrue(thrown.getMessage().contains("Error 1114"));
         assertFalse(importService.isRunning(), "Import lock must always reset so retry is never deadlocked");
         assertEquals(0, importService.getLatestStatus().get("progressPct"));
+    }
+
+    @Test
+    void stagedImportCreatesMissingDirectoryAndFailsCleanlyWhenFilesAreAbsent(@TempDir Path tempRoot) {
+        Path missingDir = tempRoot.resolve("missing/data/extracted");
+        assertFalse(Files.exists(missingDir));
+
+        AtomicReference<ImportRunEntity> latestSaved = new AtomicReference<>();
+        ImportRunRepository repo = (ImportRunRepository) Proxy.newProxyInstance(
+            ImportRunRepository.class.getClassLoader(),
+            new Class<?>[]{ImportRunRepository.class},
+            (proxy, method, args) -> {
+                if ("save".equals(method.getName())) {
+                    latestSaved.set((ImportRunEntity) args[0]);
+                    return args[0];
+                }
+                if (method.getReturnType().equals(java.util.Optional.class)) {
+                    return java.util.Optional.ofNullable(latestSaved.get());
+                }
+                return null;
+            }
+        );
+
+        DatasetImportService importService = new DatasetImportService(
+            new DatasetPersistenceService(new JdbcTemplate()), repo, new ObjectMapper()
+        );
+        ReflectionTestUtils.setField(importService, "datasetDir", missingDir.toString());
+
+        IllegalArgumentException thrown = assertThrows(
+            IllegalArgumentException.class,
+            importService::importFromConfiguredDirectory
+        );
+        assertTrue(Files.isDirectory(missingDir), "Configured dataset directory should be created automatically");
+        assertTrue(thrown.getMessage().contains("Missing required dataset files"));
+        assertNotNull(latestSaved.get());
+        assertEquals("FAILED", latestSaved.get().getStatus());
+    }
+
+    @Test
+    void zipUploadAndStagedImportEndToEndWhenDirectoryIsInitiallyMissing(@TempDir Path tempRoot) throws Exception {
+        Path sharedDir = tempRoot.resolve("volume/data/extracted");
+        assertFalse(Files.exists(sharedDir));
+
+        // Populate source files cleanly in a separate staging folder to build a valid ZIP
+        Path zipSource = tempRoot.resolve("source");
+        Files.createDirectories(zipSource);
+        writeMinimalDataset(zipSource);
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos);
+             var files = Files.list(zipSource)) {
+            for (Path f : files.toList()) {
+                zos.putNextEntry(new ZipEntry("nested/" + f.getFileName().toString()));
+                zos.write(Files.readAllBytes(f));
+                zos.closeEntry();
+            }
+        }
+
+        AtomicInteger persistedRuns = new AtomicInteger();
+        DatasetPersistenceService trackingPersistence = new DatasetPersistenceService(new JdbcTemplate()) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.of("available", false);
+            }
+
+            @Override
+            public void executeAtomicReplacement(
+                BigDecimal grossMargin,
+                BigDecimal packagingCost,
+                BigDecimal nightStoreCost,
+                String costNotes,
+                Consumer<String> progressCallback,
+                StreamingPersistenceTask task
+            ) throws Exception {
+                BatchWriter noOpWriter = (sql, rows) -> {};
+                task.execute(noOpWriter, audit -> {});
+                persistedRuns.incrementAndGet();
+            }
+        };
+
+        AtomicReference<ImportRunEntity> latestSaved = new AtomicReference<>();
+        ImportRunRepository repo = (ImportRunRepository) Proxy.newProxyInstance(
+            ImportRunRepository.class.getClassLoader(),
+            new Class<?>[]{ImportRunRepository.class},
+            (proxy, method, args) -> {
+                if ("save".equals(method.getName())) {
+                    latestSaved.set((ImportRunEntity) args[0]);
+                    return args[0];
+                }
+                if (method.getReturnType().equals(java.util.Optional.class)) {
+                    return java.util.Optional.ofNullable(latestSaved.get());
+                }
+                return null;
+            }
+        );
+
+        DatasetImportService importService = new DatasetImportService(trackingPersistence, repo, new ObjectMapper());
+        ReflectionTestUtils.setField(importService, "datasetDir", sharedDir.toString());
+
+        DataIngestionController controller = new DataIngestionController(importService);
+        ReflectionTestUtils.setField(controller, "adminApiKey", "test-key");
+
+        MockMultipartFile zipFile = new MockMultipartFile(
+            "file", "zippto_night_owl.zip", "application/zip", baos.toByteArray()
+        );
+
+        var uploadResp = controller.uploadZip(zipFile, true, "true", "test-key");
+        assertEquals(201, uploadResp.getStatusCode().value());
+        assertTrue(Files.isDirectory(sharedDir));
+        assertTrue(Files.isRegularFile(sharedDir.resolve("orders.csv")));
+        assertEquals(1, persistedRuns.get());
+
+        // Subsequent Run Staged Import reads from the same sharedDir without re-uploading
+        var importResp = controller.triggerImport(true, "true", "test-key");
+        assertEquals(200, importResp.getStatusCode().value());
+        assertEquals("COMPLETED", importResp.getBody().get("status"));
+        assertEquals(2, persistedRuns.get());
     }
 
     private void writeMinimalDataset(Path dir) throws Exception {
