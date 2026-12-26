@@ -24,7 +24,8 @@ import java.util.zip.ZipInputStream;
 public class DataIngestionController {
 
     private static final int MAX_ZIP_ENTRIES = 100;
-    private static final long MAX_UNCOMPRESSED_BYTES = 500L * 1024 * 1024; // 500 MB zip-bomb guard
+    private static final long MAX_SINGLE_FILE_BYTES = 150L * 1024 * 1024; // 150 MB per ZIP entry guard
+    private static final long MAX_UNCOMPRESSED_BYTES = 250L * 1024 * 1024; // 250 MB total uncompressed zip-bomb guard
     private static final Set<String> ALLOWED_EXTENSIONS = Set.of(".csv", ".json", ".md", ".txt");
 
     private final DatasetImportService importService;
@@ -156,11 +157,18 @@ public class DataIngestionController {
                 }
 
                 try (var out = Files.newOutputStream(target, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    long entryBytes = 0;
                     int len;
                     while ((len = zis.read(buffer)) > 0) {
+                        entryBytes += len;
+                        if (entryBytes > MAX_SINGLE_FILE_BYTES) {
+                            throw new IllegalArgumentException(
+                                "ZIP entry '" + baseName + "' exceeds the 150 MB single-file safety limit."
+                            );
+                        }
                         totalBytes += len;
                         if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
-                            throw new IllegalArgumentException("ZIP archive exceeds 500 MB uncompressed safety limit.");
+                            throw new IllegalArgumentException("ZIP archive exceeds 250 MB uncompressed safety limit.");
                         }
                         out.write(buffer, 0, len);
                     }

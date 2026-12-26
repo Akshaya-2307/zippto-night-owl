@@ -10,38 +10,40 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Transactional persistence helper for atomic staged dataset replacement.
- * Runs only AFTER all files, headers, types, and foreign keys are validated.
+ * Transactional persistence helper for atomic, low-heap streaming dataset replacement.
+ * Runs inside a single database transaction only AFTER staged validation passes.
  * Uses transactional DELETE (not DDL TRUNCATE) so any failure rolls back cleanly
  * without leaving a partially replaced dataset.
  */
 @Service
 public class DatasetPersistenceService {
 
-    private static final int BATCH_SIZE = 2500;
+    public static final int BATCH_SIZE = 1000;
     private final JdbcTemplate jdbc;
 
     public DatasetPersistenceService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @FunctionalInterface
+    public interface BatchWriter {
+        void writeBatch(String sql, List<Object[]> rows);
+    }
+
+    @FunctionalInterface
+    public interface StreamingPersistenceTask {
+        void execute(BatchWriter writer, Consumer<AuditLogRow> auditWriter) throws Exception;
+    }
+
     @Transactional(rollbackFor = Exception.class)
-    public void replaceAllAnalyticsData(
+    public void executeAtomicReplacement(
         BigDecimal grossMargin,
         BigDecimal packagingCost,
         BigDecimal nightStoreCost,
         String costNotes,
-        List<Object[]> riderCostRows,
-        List<Object[]> storeRows,
-        List<Object[]> riderRows,
-        List<Object[]> customerRows,
-        List<Object[]> experimentRows,
-        List<Object[]> orderRows,
-        List<Object[]> refundRows,
-        List<Object[]> storeNightCostRows,
-        List<AuditLogRow> auditLogs,
-        Consumer<String> progressCallback
-    ) {
+        Consumer<String> progressCallback,
+        StreamingPersistenceTask task
+    ) throws Exception {
         progressCallback.accept("Clearing previous analytics records inside transaction");
         jdbc.update("DELETE FROM refunds");
         jdbc.update("DELETE FROM store_night_costs");
@@ -74,44 +76,17 @@ public class DatasetPersistenceService {
                 notes = VALUES(notes)
         """, grossMargin, packagingCost, nightStoreCost, costNotes);
 
-        progressCallback.accept("Persisting dimensions (stores, riders, customers, experiment)");
-        batchInsert("INSERT INTO rider_costs (hour, rider_cost_per_order) VALUES (?, ?)", riderCostRows);
-        batchInsert("INSERT INTO stores (store_id, city, night_enabled) VALUES (?, ?, ?)", storeRows);
-        batchInsert("INSERT INTO riders (rider_id, city) VALUES (?, ?)", riderRows);
-        batchInsert("INSERT INTO customers (customer_id, city, signup_date) VALUES (?, ?, ?)", customerRows);
-        batchInsert("INSERT INTO experiment_assignments (customer_id, experiment_group, assigned_at) VALUES (?, ?, ?)", experimentRows);
-
-        progressCallback.accept("Persisting cleaned orders");
-        batchInsert("""
-            INSERT INTO orders (
-                order_id, customer_id, store_id, rider_id, city, raw_city,
-                created_at_ist, original_created_at, source_system, was_utc,
-                status, gmv, discount, delivery_fee, promo_code,
-                promised_minutes, delivered_minutes, operating_date, order_hour,
-                hour_band, week_number, is_night, is_post_launch, is_on_time
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """, orderRows);
-
-        progressCallback.accept("Persisting refunds & store-night fixed cost grid");
-        batchInsert(
-            "INSERT INTO refunds (refund_id, order_id, refunded_at_ist, source_system, was_utc, refund_amount, is_full_refund) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            refundRows
-        );
-        batchInsert(
-            "INSERT INTO store_night_costs (store_id, operating_date, city, night_cost_inr, order_count) VALUES (?, ?, ?, ?, ?)",
-            storeNightCostRows
-        );
-
-        for (AuditLogRow logRow : auditLogs) {
-            jdbc.update(
+        task.execute(
+            this::batchInsert,
+            logRow -> jdbc.update(
                 "INSERT INTO data_quality_logs (import_run_id, stage, issue_type, description, records_affected, sample_details) VALUES (?,?,?,?,?,?)",
                 new Object[]{
                     logRow.importRunId(), logRow.stage(), logRow.issueType(),
                     logRow.description(), logRow.recordsAffected(), logRow.sampleDetailsJson()
                 },
                 new int[]{Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.INTEGER, Types.VARCHAR}
-            );
-        }
+            )
+        );
     }
 
     private void batchInsert(String sql, List<Object[]> rows) {

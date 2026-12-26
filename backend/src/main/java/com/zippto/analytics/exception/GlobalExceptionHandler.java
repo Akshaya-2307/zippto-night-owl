@@ -68,6 +68,13 @@ public class GlobalExceptionHandler {
             "A database error occurred while executing the analytics query.");
     }
 
+    @ExceptionHandler(OutOfMemoryError.class)
+    public ResponseEntity<Map<String, Object>> handleOutOfMemory(OutOfMemoryError ex) {
+        log.error("JVM heap exhausted during request processing", ex);
+        return build(HttpStatus.SERVICE_UNAVAILABLE, "OUT_OF_MEMORY",
+            "Server ran out of JVM heap memory while processing the request. Use streaming ingestion and container-aware JVM memory limits.");
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleGeneric(Exception ex) {
         log.error("Unhandled server exception", ex);
