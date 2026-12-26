@@ -36,6 +36,22 @@ public class DataIngestionController {
         this.importService = importService;
     }
 
+    @GetMapping("/auth-status")
+    public ResponseEntity<Map<String, Object>> getAuthStatus() {
+        return ResponseEntity.ok(Map.of("adminKeyRequired", isAdminKeyConfigured()));
+    }
+
+    @PostMapping("/verify-admin-key")
+    public ResponseEntity<Map<String, Object>> verifyAdminKey(
+        @RequestHeader(value = "X-Admin-Key", required = false) String providedKey
+    ) {
+        validateAdminKey(providedKey);
+        return ResponseEntity.ok(Map.of(
+            "authorized", true,
+            "adminKeyRequired", isAdminKeyConfigured()
+        ));
+    }
+
     @PostMapping("/import")
     public ResponseEntity<Map<String, Object>> triggerImport(
         @RequestParam(defaultValue = "false") boolean confirm,
@@ -83,14 +99,22 @@ public class DataIngestionController {
         return ResponseEntity.ok(importService.getImportHistory());
     }
 
-    private void authorizeDestructiveAction(boolean confirm, String confirmHeader, String providedKey) {
-        if (adminApiKey != null && !adminApiKey.isBlank()) {
+    private boolean isAdminKeyConfigured() {
+        return adminApiKey != null && !adminApiKey.isBlank();
+    }
+
+    private void validateAdminKey(String providedKey) {
+        if (isAdminKeyConfigured()) {
             byte[] expected = adminApiKey.getBytes(StandardCharsets.UTF_8);
             byte[] actual = (providedKey == null ? "" : providedKey).getBytes(StandardCharsets.UTF_8);
             if (!MessageDigest.isEqual(expected, actual)) {
                 throw new SecurityException("Valid X-Admin-Key header is required for dataset ingestion.");
             }
         }
+    }
+
+    private void authorizeDestructiveAction(boolean confirm, String confirmHeader, String providedKey) {
+        validateAdminKey(providedKey);
         boolean confirmed = confirm || "true".equalsIgnoreCase(confirmHeader) || "REIMPORT".equalsIgnoreCase(confirmHeader);
         if (!confirmed) {
             throw new IllegalArgumentException("Destructive dataset re-import requires confirmation (?confirm=true or header X-Zippto-Confirm: true).");

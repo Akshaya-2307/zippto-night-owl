@@ -58,15 +58,32 @@ export const zipptoApi = {
   getDataQualitySummary: () => api.get('/data-quality/summary').then(r => r.data),
   getDataQualityIssues: () => api.get('/data-quality/issues').then(r => r.data),
   getCleaningLog: () => api.get('/data-quality/cleaning-log').then(r => r.data),
+  getImportAuthStatus: () => api.get('/data/auth-status').then(r => r.data),
+  verifyAdminKey: (adminKey) =>
+    api.post('/data/verify-admin-key', null, {
+      headers: adminKey ? { 'X-Admin-Key': adminKey } : {},
+    }).then(r => r.data),
   getImportStatus: () => api.get('/data/import-status').then(r => r.data),
   getImportHistory: () => api.get('/data/import-history').then(r => r.data),
-  triggerImport: () => api.post('/data/import', null, { params: { confirm: true }, headers: { 'X-Zippto-Confirm': 'true' } }).then(r => r.data),
-  uploadDatasetZip: (file) => {
+  triggerImport: (adminKey) =>
+    api.post('/data/import', null, {
+      params: { confirm: true },
+      timeout: 600000,
+      headers: {
+        'X-Zippto-Confirm': 'true',
+        ...(adminKey ? { 'X-Admin-Key': adminKey } : {}),
+      },
+    }).then(r => r.data),
+  uploadDatasetZip: (file, adminKey) => {
     const form = new FormData()
     form.append('file', file)
     return api.post('/data/upload', form, {
       params: { confirm: true },
-      headers: { 'X-Zippto-Confirm': 'true', 'Content-Type': 'multipart/form-data' },
+      timeout: 600000,
+      headers: {
+        'X-Zippto-Confirm': 'true',
+        ...(adminKey ? { 'X-Admin-Key': adminKey } : {}),
+      },
     }).then(r => r.data)
   },
 

@@ -3,7 +3,10 @@ import { motion, AnimatePresence } from 'framer-motion'
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Cell
 } from 'recharts'
-import { ShieldCheck, RefreshCw, Upload, AlertTriangle, CheckCircle2, Clock, FileWarning, Globe } from 'lucide-react'
+import {
+  ShieldCheck, RefreshCw, Upload, AlertTriangle, CheckCircle2, Clock,
+  FileWarning, Globe, KeyRound, Lock, Unlock, X
+} from 'lucide-react'
 import { zipptoApi } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { useToast } from '../context/ToastContext'
@@ -11,6 +14,25 @@ import { KpiCard, ChartCard, LoadingState, ErrorState, PageHeader } from '../com
 import { StaggerGrid, StaggerItem, RevealSection, EASE_ENTERPRISE } from '../components/MotionPrimitives'
 import { DataTable } from '../components/DataTable'
 import { fmtNumber } from '../utils/format'
+
+const ADMIN_KEY_SESSION_STORAGE = 'zippto-admin-session-key'
+
+function readSessionAdminKey() {
+  try {
+    return sessionStorage.getItem(ADMIN_KEY_SESSION_STORAGE) || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSessionAdminKey(key) {
+  try {
+    if (key) sessionStorage.setItem(ADMIN_KEY_SESSION_STORAGE, key)
+    else sessionStorage.removeItem(ADMIN_KEY_SESSION_STORAGE)
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
 export default function DataQualityPage() {
   const { refreshSystemMeta } = useFilters()
@@ -21,19 +43,28 @@ export default function DataQualityPage() {
   const [loading, setLoading] = useState(true)
   const [importing, setImporting] = useState(false)
   const [liveStatus, setLiveStatus] = useState(null)
-  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [modalMode, setModalMode] = useState(null) // 'import' | 'upload' | 'unlock' | null
+  const [pendingZipFile, setPendingZipFile] = useState(null)
+  const [adminKeyRequired, setAdminKeyRequired] = useState(false)
+  const [sessionAdminKey, setSessionAdminKey] = useState(() => readSessionAdminKey())
+  const [adminKeyInput, setAdminKeyInput] = useState('')
+  const [verifyingKey, setVerifyingKey] = useState(false)
+  const [authError, setAuthError] = useState(null)
+  const [actionError, setActionError] = useState(null)
   const [error, setError] = useState(null)
   const fileInputRef = useRef(null)
 
   const load = async () => {
     setLoading(true); setError(null)
     try {
-      const [s, l, h] = await Promise.all([
+      const [s, l, h, authRes] = await Promise.all([
         zipptoApi.getDataQualitySummary(),
         zipptoApi.getCleaningLog(),
         zipptoApi.getImportHistory(),
+        zipptoApi.getImportAuthStatus().catch(() => ({ adminKeyRequired: false })),
       ])
       setSummary(s); setLogs(l); setHistory(h)
+      setAdminKeyRequired(Boolean(authRes?.adminKeyRequired))
       setLiveStatus({
         inProgress: s.inProgress,
         progressPct: s.progressPct ?? 100,
@@ -53,38 +84,137 @@ export default function DataQualityPage() {
     return () => clearInterval(timer)
   }, [importing])
 
-  const executeReimport = async () => {
-    setConfirmOpen(false)
-    setImporting(true)
-    setLiveStatus({ inProgress: true, progressPct: 5, currentStage: 'VALIDATING_FILES' })
-    try {
-      const res = await zipptoApi.triggerImport()
-      setLiveStatus(res)
-      notify(`Import completed: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders loaded.`, 'success')
-      await Promise.all([load(), refreshSystemMeta()])
-    } catch (e) {
-      const msg = e?.response?.data?.message || e.message
-      notify(`Import failed: ${msg}`, 'error')
-      setError(msg)
-    } finally {
-      setImporting(false)
-    }
+  const closeModal = () => {
+    setModalMode(null)
+    setPendingZipFile(null)
+    setAdminKeyInput('')
+    setAuthError(null)
   }
 
-  const handleZipUpload = async (e) => {
+  const lockAdminSession = () => {
+    writeSessionAdminKey('')
+    setSessionAdminKey('')
+    setAdminKeyInput('')
+    notify('Admin key cleared from this browser tab.', 'info')
+  }
+
+  const isAuthFailure = (err) => {
+    const status = err?.response?.status
+    const msg = String(err?.response?.data?.message || err?.message || '')
+    return status === 401 || status === 403 || msg.includes('X-Admin-Key')
+  }
+
+  const openImportModal = () => {
+    setAuthError(null)
+    setActionError(null)
+    setAdminKeyInput('')
+    setModalMode('import')
+  }
+
+  const openUnlockModal = () => {
+    setAuthError(null)
+    setAdminKeyInput('')
+    setModalMode('unlock')
+  }
+
+  const handleZipSelected = (e) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    setImporting(true)
-    setLiveStatus({ inProgress: true, progressPct: 5, currentStage: 'UPLOADING_AND_VALIDATING_ZIP' })
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      const msg = 'Please select a valid .zip dataset archive.'
+      setActionError(msg)
+      notify(msg, 'error')
+      return
+    }
+    setAuthError(null)
+    setActionError(null)
+    setAdminKeyInput('')
+    setPendingZipFile(file)
+    setModalMode('upload')
+  }
+
+  const handleVerifyKeyOnly = async () => {
+    const candidate = adminKeyInput.trim()
+    if (!candidate) {
+      setAuthError('Enter your admin key before verifying.')
+      return
+    }
+    setVerifyingKey(true)
+    setAuthError(null)
     try {
-      const res = await zipptoApi.uploadDatasetZip(file)
+      await zipptoApi.verifyAdminKey(candidate)
+      writeSessionAdminKey(candidate)
+      setSessionAdminKey(candidate)
+      notify('Admin key verified for this browser session.', 'success')
+      closeModal()
+    } catch (err) {
+      const msg = err?.response?.data?.message || err.message || 'Invalid X-Admin-Key.'
+      setAuthError(msg)
+      writeSessionAdminKey('')
+      setSessionAdminKey('')
+    } finally {
+      setVerifyingKey(false)
+    }
+  }
+
+  const executeAuthorizedAction = async () => {
+    const activeKey = adminKeyInput.trim() || sessionAdminKey
+    if (adminKeyRequired && !activeKey) {
+      setAuthError('Valid X-Admin-Key is required in production. Enter your admin key below.')
+      return
+    }
+
+    const mode = modalMode
+    const zipFile = pendingZipFile
+
+    setModalMode(null)
+    setAuthError(null)
+    setActionError(null)
+    setImporting(true)
+    setLiveStatus({
+      inProgress: true,
+      progressPct: 5,
+      currentStage: mode === 'upload' ? 'UPLOADING_AND_VALIDATING_ZIP' : 'VALIDATING_FILES',
+    })
+
+    try {
+      const res = mode === 'upload'
+        ? await zipptoApi.uploadDatasetZip(zipFile, activeKey)
+        : await zipptoApi.triggerImport(activeKey)
+
+      if (activeKey) {
+        writeSessionAdminKey(activeKey)
+        setSessionAdminKey(activeKey)
+      }
+      setPendingZipFile(null)
+      setAdminKeyInput('')
       setLiveStatus(res)
-      notify(`ZIP uploaded & imported: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders.`, 'success')
+      notify(
+        mode === 'upload'
+          ? `ZIP uploaded & imported: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders.`
+          : `Import completed: ${fmtNumber(res.cleanedDeliveredCount)} delivered orders loaded.`,
+        'success'
+      )
       await Promise.all([load(), refreshSystemMeta()])
     } catch (err) {
-      const msg = err?.response?.data?.message || err.message
-      notify(`ZIP import rejected: ${msg}`, 'error')
+      const serverMsg = err?.response?.data?.message || err.message
+      if (isAuthFailure(err)) {
+        writeSessionAdminKey('')
+        setSessionAdminKey('')
+        setAdminKeyRequired(true)
+        setAdminKeyInput('')
+        setAuthError(
+          `${serverMsg} Enter the matching ZIPPTO_ADMIN_API_KEY configured on the backend.`
+        )
+        setPendingZipFile(zipFile)
+        setModalMode(mode)
+        notify(`Authentication failed: ${serverMsg}`, 'error')
+      } else {
+        setPendingZipFile(null)
+        setActionError(serverMsg)
+        notify(`${mode === 'upload' ? 'ZIP import' : 'Import'} failed: ${serverMsg}`, 'error')
+      }
     } finally {
       setImporting(false)
     }
@@ -102,30 +232,73 @@ export default function DataQualityPage() {
     { name: 'Clean Delivered', count: summary?.cleanedDeliveredCount || 0, color: 'var(--color-success)' },
   ]
 
+  const isSessionUnlocked = Boolean(sessionAdminKey)
+
   return (
     <div className="z-page-stack">
       <PageHeader
         title="Data Quality & Staged Ingestion Monitor"
         subtitle={`Full reconciliation from raw CSV/JSON to MySQL 8 tables · Latest Run: ${summary?.runId || 'None'}`}
         badge={
-          <span className={`z-badge ${summary?.status === 'COMPLETED' ? 'z-badge-positive' : 'z-badge-warning'}`}>
-            {summary?.status || 'NOT_IMPORTED'}
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className={`z-badge ${summary?.status === 'COMPLETED' ? 'z-badge-positive' : 'z-badge-warning'}`}>
+              {summary?.status || 'NOT_IMPORTED'}
+            </span>
+            {adminKeyRequired && (
+              isSessionUnlocked ? (
+                <button
+                  type="button"
+                  onClick={lockAdminSession}
+                  className="z-badge z-badge-positive cursor-pointer bg-transparent"
+                  title="Click to clear admin key from this browser tab"
+                >
+                  <Unlock className="h-3 w-3" /> Admin Unlocked · Lock
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={openUnlockModal}
+                  className="z-badge z-badge-warning cursor-pointer bg-transparent"
+                  title="Enter ZIPPTO_ADMIN_API_KEY to authorize uploads and re-imports"
+                >
+                  <Lock className="h-3 w-3" /> Admin Key Required
+                </button>
+              )
+            )}
+          </div>
         }
         action={
           <div className="flex items-center gap-2 flex-wrap">
-            <input ref={fileInputRef} type="file" accept=".zip" onChange={handleZipUpload} className="hidden" />
+            <input ref={fileInputRef} type="file" accept=".zip" onChange={handleZipSelected} className="hidden" />
             <motion.button whileTap={{ scale: 0.97 }} onClick={() => fileInputRef.current?.click()} disabled={importing} className="z-btn z-btn-secondary">
               <Upload className="h-3.5 w-3.5" />
               Upload Dataset ZIP
             </motion.button>
-            <motion.button whileTap={{ scale: 0.97 }} onClick={() => setConfirmOpen(true)} disabled={importing} className="z-btn z-btn-primary">
+            <motion.button whileTap={{ scale: 0.97 }} onClick={openImportModal} disabled={importing} className="z-btn z-btn-primary">
               <RefreshCw className={`h-3.5 w-3.5 ${importing ? 'animate-spin' : ''}`} />
               {importing ? 'Importing...' : 'Run Staged Import'}
             </motion.button>
           </div>
         }
       />
+
+      {actionError && (
+        <div className="z-error-banner flex items-start justify-between gap-3">
+          <div>
+            <h4 className="text-sm font-semibold m-0">Dataset Ingestion Error</h4>
+            <p className="mt-1 text-xs opacity-90 mb-0">{actionError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Dismiss error"
+            className="bg-transparent border-0 cursor-pointer"
+            style={{ color: 'var(--color-danger)' }}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       <AnimatePresence>
         {(importing || liveStatus?.inProgress) && (
@@ -151,13 +324,13 @@ export default function DataQualityPage() {
       </AnimatePresence>
 
       <AnimatePresence>
-        {confirmOpen && (
+        {modalMode && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="z-modal-backdrop"
-            onClick={() => setConfirmOpen(false)}
+            onClick={closeModal}
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.96, y: -8 }}
@@ -168,19 +341,94 @@ export default function DataQualityPage() {
               onClick={e => e.stopPropagation()}
             >
               <div className="flex items-start gap-3">
-                <div className="z-kpi-icon" style={{ backgroundColor: 'var(--color-warning-soft)', color: 'var(--color-warning)' }}>
-                  <AlertTriangle className="h-4 w-4" />
+                <div
+                  className="z-kpi-icon"
+                  style={{
+                    backgroundColor: modalMode === 'unlock' ? 'var(--accent-primary-soft)' : 'var(--color-warning-soft)',
+                    color: modalMode === 'unlock' ? 'var(--accent-primary)' : 'var(--color-warning)',
+                  }}
+                >
+                  {modalMode === 'unlock' ? <KeyRound className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
                 </div>
-                <div>
-                  <h3 className="z-card-title">Confirm Staged Dataset Re-Import</h3>
+                <div className="min-w-0 flex-1">
+                  <h3 className="z-card-title">
+                    {modalMode === 'upload'
+                      ? 'Confirm & Authorize Dataset ZIP Upload'
+                      : modalMode === 'unlock'
+                      ? 'Authorize Admin Ingestion Key'
+                      : 'Confirm Staged Dataset Re-Import'}
+                  </h3>
                   <p className="z-card-subtitle mt-1 leading-relaxed">
-                    This validates all 7 dataset files, re-runs UTC→IST normalization, deduplication, and refund extraction, and atomically replaces existing MySQL analytics records. Failed validations preserve existing data.
+                    {modalMode === 'upload' && pendingZipFile
+                      ? `Selected archive: ${pendingZipFile.name} (${(pendingZipFile.size / (1024 * 1024)).toFixed(2)} MB). Files are validated in staging before atomically updating MySQL.`
+                      : modalMode === 'unlock'
+                      ? 'Enter the backend ZIPPTO_ADMIN_API_KEY once to authorize dataset uploads and staged re-imports for this tab session. Never stored in Vite bundles or public storage.'
+                      : 'Validates all 7 dataset files from the configured backend directory, re-runs UTC→IST normalization and deduplication, and atomically replaces MySQL analytics records.'}
                   </p>
                 </div>
               </div>
+
+              {(adminKeyRequired || modalMode === 'unlock') && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="zippto-admin-key-input" className="z-kpi-label">
+                      Admin Key (<span className="z-mono">X-Admin-Key</span>)
+                    </label>
+                    {isSessionUnlocked && modalMode !== 'unlock' && (
+                      <span className="z-badge z-badge-positive">
+                        <Unlock className="h-3 w-3" /> Using active tab session key
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="zippto-admin-key-input"
+                    type="password"
+                    autoComplete="off"
+                    value={adminKeyInput}
+                    onChange={e => {
+                      setAdminKeyInput(e.target.value)
+                      if (authError) setAuthError(null)
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        modalMode === 'unlock' ? handleVerifyKeyOnly() : executeAuthorizedAction()
+                      }
+                    }}
+                    placeholder={
+                      isSessionUnlocked && modalMode !== 'unlock'
+                        ? 'Leave blank to reuse session key, or paste a new key'
+                        : 'Paste server ZIPPTO_ADMIN_API_KEY...'
+                    }
+                    className="z-input w-full"
+                  />
+                  {authError && (
+                    <div
+                      className="rounded-md px-3 py-2 text-xs"
+                      style={{
+                        backgroundColor: 'var(--color-danger-soft)',
+                        color: 'var(--color-danger)',
+                        border: '1px solid rgba(220, 104, 104, 0.35)',
+                      }}
+                    >
+                      {authError}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2">
-                <button onClick={() => setConfirmOpen(false)} className="z-btn z-btn-secondary">Cancel</button>
-                <button onClick={executeReimport} className="z-btn z-btn-primary">Confirm &amp; Start Import</button>
+                <button type="button" onClick={closeModal} className="z-btn z-btn-secondary">Cancel</button>
+                {modalMode === 'unlock' ? (
+                  <button type="button" onClick={handleVerifyKeyOnly} disabled={verifyingKey} className="z-btn z-btn-primary">
+                    <KeyRound className="h-3.5 w-3.5" />
+                    {verifyingKey ? 'Verifying...' : 'Verify & Unlock Session'}
+                  </button>
+                ) : (
+                  <button type="button" onClick={executeAuthorizedAction} className="z-btn z-btn-primary">
+                    {modalMode === 'upload' ? 'Authorize & Upload ZIP' : 'Confirm & Start Import'}
+                  </button>
+                )}
               </div>
             </motion.div>
           </motion.div>
