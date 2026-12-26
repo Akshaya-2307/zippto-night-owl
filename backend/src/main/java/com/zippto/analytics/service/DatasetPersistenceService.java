@@ -21,6 +21,27 @@ public class DatasetPersistenceService {
 
     public static final int BATCH_SIZE = 500;
 
+    public static final List<String> REDUNDANT_ORDERS_INDEXES = List.of(
+        "idx_orders_hourband_status",
+        "idx_orders_week_post_status_night",
+        "idx_orders_hour_post_status",
+        "idx_orders_city_post_status_night",
+        "idx_orders_status_date"
+    );
+
+    public static final int[] CUSTOMERS_SQL_TYPES = new int[]{
+        Types.VARCHAR, Types.VARCHAR, Types.DATE
+    };
+
+    public static final int[] EXPERIMENT_SQL_TYPES = new int[]{
+        Types.VARCHAR, Types.VARCHAR, Types.DATE
+    };
+
+    public static final int[] REFUNDS_SQL_TYPES = new int[]{
+        Types.VARCHAR, Types.VARCHAR, Types.TIMESTAMP,
+        Types.VARCHAR, Types.TINYINT, Types.DECIMAL, Types.TINYINT
+    };
+
     public static final int[] ORDERS_SQL_TYPES = new int[]{
         Types.VARCHAR,   // order_id
         Types.VARCHAR,   // customer_id
@@ -154,6 +175,162 @@ public class DatasetPersistenceService {
     }
 
     /**
+     * Safely prunes redundant low-cardinality indexes on `orders` and converts EMPTY large tables
+     * to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8 without ever deleting existing production data.
+     */
+    public StorageOptimizationResult optimizeSchemaForStorageWithoutDataLoss() {
+        List<String> droppedIndexes = new ArrayList<>();
+        List<String> compressedTables = new ArrayList<>();
+
+        try {
+            List<String> existingIndexes = jdbc.queryForList("""
+                SELECT DISTINCT INDEX_NAME
+                FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'orders'
+            """, String.class);
+
+            Set<String> idxSet = new HashSet<>();
+            for (String idx : existingIndexes) {
+                if (idx != null) idxSet.add(idx.toLowerCase(Locale.ROOT));
+            }
+            for (String redundant : REDUNDANT_ORDERS_INDEXES) {
+                if (idxSet.contains(redundant.toLowerCase(Locale.ROOT))) {
+                    try {
+                        jdbc.execute("ALTER TABLE orders DROP INDEX " + redundant);
+                        droppedIndexes.add(redundant);
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            String filePerTable = "0";
+            try {
+                filePerTable = String.valueOf(jdbc.queryForObject("SELECT @@innodb_file_per_table", String.class));
+            } catch (Exception ignored) {}
+
+            if ("1".equals(filePerTable) || "ON".equalsIgnoreCase(filePerTable)) {
+                for (String tbl : List.of("orders", "refunds", "experiment_assignments", "customers")) {
+                    try {
+                        String rowFmt = jdbc.queryForObject("""
+                            SELECT ROW_FORMAT
+                            FROM information_schema.TABLES
+                            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+                        """, String.class, tbl);
+                        Integer hasRows = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM " + tbl + " LIMIT 1)", Integer.class);
+                        if (!"Compressed".equalsIgnoreCase(rowFmt) && (hasRows == null || hasRows == 0)) {
+                            jdbc.execute("ALTER TABLE " + tbl + " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8");
+                            compressedTables.add(tbl);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+
+        return new StorageOptimizationResult(droppedIndexes, compressedTables);
+    }
+
+    /**
+     * Checks live MySQL storage metadata and estimates whether the full dataset import
+     * can safely fit within the configured volume limit (e.g., 500 MB Railway free tier).
+     */
+    public StorageBudgetReport assessPreImportStorageBudget(
+        int incomingOrderRows,
+        int incomingRefundRows,
+        int incomingCustomerRows,
+        double volumeLimitMb
+    ) {
+        Map<String, Object> snap = inspectStorageSnapshot();
+        if (!Boolean.TRUE.equals(snap.get("available"))) {
+            return new StorageBudgetReport(
+                false, true, volumeLimitMb, 0, 0, 0, 0, 0,
+                "Dynamic", 0, 0, "Storage inspection unavailable on current database connection."
+            );
+        }
+
+        String ordersRowFormat = String.valueOf(snap.getOrDefault("ordersRowFormat", "Dynamic"));
+        boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
+        int secondaryIndexes = toInt(snap.get("ordersSecondaryIndexCount"), compressed ? 5 : 10);
+        boolean ordersHasExistingData = toBoolean(snap.get("ordersHasRows"));
+        double currentDbMb = toDecimal(snap.get("totalAllocatedMb")).doubleValue()
+            + toDecimal(snap.get("totalFreeMb")).doubleValue();
+        double currentOrdersMb = toDecimal(snap.get("ordersTotalMb")).doubleValue()
+            + toDecimal(snap.get("ordersFreeMb")).doubleValue();
+
+        double systemTablespaceMb = toDecimal(snap.get("systemTablespaceMb")).doubleValue();
+        double existingBinlogMb = toDecimal(snap.get("existingBinlogMb")).doubleValue();
+        // MySQL 8 base runtime on Linux: ~29 MB mysql system DB + ~100 MB redo logs if FILES gives partial count
+        double baseMySqlOverheadMb = Math.max(130.0, systemTablespaceMb + 100.0);
+
+        // Empirically calibrated per-row bytes on Zippto orders (325,642 rows -> 68 MB compressed/5 idx, 238 MB dynamic/10 idx)
+        double indexFactor = Math.max(0.65, secondaryIndexes / (compressed ? 5.0 : 10.0));
+        double estOrdersMb = compressed
+            ? Math.max(1.0, (incomingOrderRows * 0.000209) * indexFactor)
+            : Math.max(1.0, (incomingOrderRows * 0.000731) * indexFactor);
+        double estOtherTablesMb = compressed
+            ? Math.max(1.0, (incomingCustomerRows * 0.00018) + (incomingRefundRows * 0.00012) + 0.5)
+            : Math.max(2.0, (incomingCustomerRows * 0.00020) + (incomingRefundRows * 0.00019) + 0.5);
+        double estimatedFinalDbMb = round2(estOrdersMb + estOtherTablesMb);
+
+        // Existing .ibd allocations remain on disk across transactional DELETE+INSERT; peak uses max(current, incoming)
+        double peakTableFootprintMb = Math.max(currentDbMb, estimatedFinalDbMb);
+        double estimatedImportBurstMb = ordersHasExistingData
+            ? round2(currentOrdersMb + estOrdersMb)
+            : round2(estOrdersMb * 0.95);
+        double estimatedTotalPeakMb = round2(baseMySqlOverheadMb + existingBinlogMb + peakTableFootprintMb + estimatedImportBurstMb);
+
+        boolean fitsWithinLimit = volumeLimitMb <= 0 || estimatedTotalPeakMb <= volumeLimitMb;
+        String summary;
+        if (fitsWithinLimit) {
+            summary = String.format(
+                "Pre-import MySQL budget check OK: orders=%s (%d indexes), estFinalDB=%.1f MB, estImportBurst=%.1f MB, base+binlog=%.1f MB -> estPeak=%.1f MB%s.",
+                ordersRowFormat, secondaryIndexes, estimatedFinalDbMb, estimatedImportBurstMb,
+                baseMySqlOverheadMb + existingBinlogMb, estimatedTotalPeakMb,
+                volumeLimitMb > 0 ? String.format(" (limit %.0f MB)", volumeLimitMb) : ""
+            );
+        } else {
+            List<String> actions = new ArrayList<>();
+            if (!compressed) {
+                actions.add("convert non-empty tables to ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8");
+            }
+            if (secondaryIndexes > 5) {
+                actions.add("drop redundant secondary indexes on orders");
+            }
+            if (existingBinlogMb > 40.0) {
+                actions.add(String.format("run PURGE BINARY LOGS BEFORE NOW() to reclaim %.1f MB of old binary logs", existingBinlogMb));
+            }
+            if (ordersHasExistingData) {
+                actions.add("approve clearing old rows/tables before re-import so DELETE+INSERT undo logs do not double disk usage");
+            }
+            if (actions.isEmpty()) {
+                actions.add("increase MySQL volume above 500 MB or purge binary logs");
+            }
+            summary = String.format(
+                "Insufficient MySQL storage budget before import: estPeak=%.1f MB exceeds %.0f MB limit " +
+                "(orders=%s/%d indexes est %.1f MB, currentDB=%.1f MB, baseMySQL=%.1f MB, binlogs=%.1f MB, txBurst=%.1f MB). " +
+                "Existing data was NOT modified. Required actions: %s.",
+                estimatedTotalPeakMb, volumeLimitMb, ordersRowFormat, secondaryIndexes,
+                estimatedFinalDbMb, currentDbMb, baseMySqlOverheadMb, existingBinlogMb,
+                estimatedImportBurstMb, String.join("; ", actions)
+            );
+        }
+
+        return new StorageBudgetReport(
+            true,
+            fitsWithinLimit,
+            volumeLimitMb,
+            round2(currentDbMb),
+            estimatedFinalDbMb,
+            estimatedImportBurstMb,
+            round2(existingBinlogMb),
+            estimatedTotalPeakMb,
+            ordersRowFormat,
+            secondaryIndexes,
+            toInt(snap.get("redundantOrdersIndexCount"), 0),
+            summary
+        );
+    }
+
+    /**
      * Reads live MySQL table sizes and InnoDB configuration from information_schema.
      * Gracefully returns empty diagnostics on non-MySQL/test connections.
      */
@@ -205,6 +382,53 @@ public class DatasetPersistenceService {
                 innodbFilePerTable = "1".equals(innodbFilePerTable) || "ON".equalsIgnoreCase(innodbFilePerTable) ? "ON" : innodbFilePerTable;
             } catch (Exception ignored) {}
 
+            int ordersSecondaryIndexCount = 0;
+            List<String> redundantPresent = new ArrayList<>();
+            try {
+                List<String> idxNames = jdbc.queryForList("""
+                    SELECT DISTINCT INDEX_NAME
+                    FROM information_schema.STATISTICS
+                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND INDEX_NAME <> 'PRIMARY'
+                """, String.class);
+                ordersSecondaryIndexCount = idxNames.size();
+                Set<String> lower = new HashSet<>();
+                for (String n : idxNames) if (n != null) lower.add(n.toLowerCase(Locale.ROOT));
+                for (String r : REDUNDANT_ORDERS_INDEXES) {
+                    if (lower.contains(r.toLowerCase(Locale.ROOT))) redundantPresent.add(r);
+                }
+            } catch (Exception ignored) {}
+
+            boolean ordersHasRows = false;
+            try {
+                Integer ex = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM orders LIMIT 1)", Integer.class);
+                ordersHasRows = ex != null && ex == 1;
+            } catch (Exception ignored) {}
+
+            BigDecimal systemTablespaceMb = BigDecimal.ZERO;
+            try {
+                BigDecimal sys = jdbc.queryForObject("""
+                    SELECT COALESCE(ROUND(SUM(TOTAL_EXTENTS * EXTENT_SIZE) / 1048576, 2), 0)
+                    FROM information_schema.FILES
+                    WHERE TABLESPACE_NAME IN ('innodb_system', 'innodb_temporary')
+                       OR TABLESPACE_NAME LIKE 'innodb_undo%'
+                """, BigDecimal.class);
+                if (sys != null) systemTablespaceMb = sys;
+            } catch (Exception ignored) {}
+
+            BigDecimal existingBinlogMb = BigDecimal.ZERO;
+            try {
+                List<Map<String, Object>> binlogs = jdbc.queryForList("SHOW BINARY LOGS");
+                long totalBytes = 0L;
+                for (Map<String, Object> b : binlogs) {
+                    Object sz = b.get("File_size");
+                    if (sz instanceof Number n) totalBytes += n.longValue();
+                }
+                existingBinlogMb = BigDecimal.valueOf(totalBytes / 1048576.0).setScale(2, RoundingMode.HALF_UP);
+            } catch (Exception ignored) {}
+
+            boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
+            double estCompressedPeakMb = 130.0 + 78.0 + 68.0; // base + compressed DB + insert burst
+
             out.put("available", true);
             out.put("totalDataMb", totalData.setScale(2, RoundingMode.HALF_UP));
             out.put("totalIndexMb", totalIndex.setScale(2, RoundingMode.HALF_UP));
@@ -212,12 +436,19 @@ public class DatasetPersistenceService {
             out.put("totalAllocatedMb", totalData.add(totalIndex).setScale(2, RoundingMode.HALF_UP));
             out.put("ordersEngine", ordersEngine);
             out.put("ordersRowFormat", ordersRowFormat);
+            out.put("ordersHasRows", ordersHasRows);
+            out.put("ordersSecondaryIndexCount", ordersSecondaryIndexCount);
+            out.put("redundantOrdersIndexCount", redundantPresent.size());
+            out.put("redundantOrdersIndexes", redundantPresent);
             out.put("ordersDataMb", ordersData.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersIndexMb", ordersIndex.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersFreeMb", ordersFree.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersTotalMb", ordersData.add(ordersIndex).setScale(2, RoundingMode.HALF_UP));
+            out.put("systemTablespaceMb", systemTablespaceMb.setScale(2, RoundingMode.HALF_UP));
+            out.put("existingBinlogMb", existingBinlogMb);
             out.put("innodbFilePerTable", innodbFilePerTable);
-            out.put("recommendedMinVolumeGb", 2);
+            out.put("fits500MbWithCompression", compressed && redundantPresent.isEmpty());
+            out.put("estimatedCompressedCleanPeakMb", round2(estCompressedPeakMb));
             out.put("tables", tables);
         } catch (Exception ex) {
             out.put("available", false);
@@ -225,11 +456,43 @@ public class DatasetPersistenceService {
         return out;
     }
 
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static int toInt(Object v, int def) {
+        return (v instanceof Number n) ? n.intValue() : def;
+    }
+
+    private static boolean toBoolean(Object v) {
+        return (v instanceof Boolean b) && b;
+    }
+
     private static BigDecimal toDecimal(Object v) {
         if (v instanceof BigDecimal bd) return bd;
         if (v instanceof Number n) return BigDecimal.valueOf(n.doubleValue());
         return BigDecimal.ZERO;
     }
+
+    public record StorageOptimizationResult(
+        List<String> droppedRedundantIndexes,
+        List<String> compressedEmptyTables
+    ) {}
+
+    public record StorageBudgetReport(
+        boolean available,
+        boolean fitsWithinLimit,
+        double volumeLimitMb,
+        double currentDbMb,
+        double estimatedFinalDbMb,
+        double estimatedImportBurstMb,
+        double existingBinlogMb,
+        double estimatedTotalPeakMb,
+        String ordersRowFormat,
+        int ordersSecondaryIndexes,
+        int redundantIndexesRemaining,
+        String summary
+    ) {}
 
     public record AuditLogRow(
         String importRunId,

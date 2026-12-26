@@ -28,15 +28,16 @@ BEGIN
 END$$
 DELIMITER ;
 
--- Composite analytics indexes on orders
+-- Essential high-value composite indexes on orders (tuned for 500 MB MySQL 8 free-tier budget).
+-- Keeping only these 3 composite indexes (plus FK indexes & PRIMARY) shrinks orders.ibd from ~248 MB (Dynamic)
+-- to ~68 MB (COMPRESSED KEY_BLOCK_SIZE=8) while still serving all 12 analytical queries & ITT joins cleanly.
 CALL zippto_create_index('orders', 'idx_orders_post_status_night', 'is_post_launch, status, is_night');
-CALL zippto_create_index('orders', 'idx_orders_city_post_status_night', 'city, is_post_launch, status, is_night');
-CALL zippto_create_index('orders', 'idx_orders_status_date', 'status, operating_date');
 CALL zippto_create_index('orders', 'idx_orders_store_date_night', 'store_id, operating_date, is_night, status');
 CALL zippto_create_index('orders', 'idx_orders_customer_post_night', 'customer_id, is_post_launch, is_night, status');
-CALL zippto_create_index('orders', 'idx_orders_hour_post_status', 'order_hour, is_post_launch, status');
-CALL zippto_create_index('orders', 'idx_orders_week_post_status_night', 'week_number, is_post_launch, status, is_night');
-CALL zippto_create_index('orders', 'idx_orders_hourband_status', 'hour_band, is_post_launch, status');
+
+-- Redundant low-cardinality/overlapping composite indexes (~85 MB bloat uncompressed) intentionally omitted:
+--   idx_orders_city_post_status_night, idx_orders_status_date,
+--   idx_orders_hour_post_status, idx_orders_week_post_status_night, idx_orders_hourband_status
 
 -- Store-night lookup index
 CALL zippto_create_index('store_night_costs', 'idx_snc_city_date', 'city, operating_date');

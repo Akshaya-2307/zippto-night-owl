@@ -283,6 +283,143 @@ class DatasetStorageAndRetryTest {
         assertEquals(2, persistedRuns.get());
     }
 
+    @Test
+    void storageBudgetFitsWithin500MbWhenCompressedAndPruned() {
+        DatasetPersistenceService svc = new DatasetPersistenceService(new JdbcTemplate()) {
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.of(
+                    "available", true,
+                    "ordersRowFormat", "Compressed",
+                    "ordersSecondaryIndexCount", 5,
+                    "ordersHasRows", false,
+                    "totalAllocatedMb", new BigDecimal("0.00"),
+                    "totalFreeMb", new BigDecimal("0.00"),
+                    "systemTablespaceMb", new BigDecimal("30.00"),
+                    "existingBinlogMb", new BigDecimal("5.00"),
+                    "redundantOrdersIndexCount", 0
+                );
+            }
+        };
+
+        var report = svc.assessPreImportStorageBudget(325642, 10005, 42000, 500.0);
+        assertTrue(report.available());
+        assertTrue(report.fitsWithinLimit(), "Compressed 3-composite-index layout should fit within 500 MB");
+        assertTrue(report.estimatedFinalDbMb() < 85.0);
+        assertTrue(report.estimatedTotalPeakMb() < 350.0);
+    }
+
+    @Test
+    void storageBudgetRejectsBeforeImportWhenUncompressedDynamicExceeds500Mb(@TempDir Path tempRoot) throws Exception {
+        writeMinimalDataset(tempRoot);
+
+        AtomicInteger replacementCalls = new AtomicInteger();
+        DatasetPersistenceService overloadedPersistence = new DatasetPersistenceService(new JdbcTemplate()) {
+            @Override
+            public StorageOptimizationResult optimizeSchemaForStorageWithoutDataLoss() {
+                return new StorageOptimizationResult(List.of(), List.of());
+            }
+
+            @Override
+            public Map<String, Object> inspectStorageSnapshot() {
+                return Map.ofEntries(
+                    Map.entry("available", true),
+                    Map.entry("ordersRowFormat", "Dynamic"),
+                    Map.entry("ordersSecondaryIndexCount", 10),
+                    Map.entry("ordersHasRows", true),
+                    Map.entry("totalAllocatedMb", new BigDecimal("248.47")),
+                    Map.entry("totalFreeMb", new BigDecimal("16.00")),
+                    Map.entry("ordersTotalMb", new BigDecimal("238.16")),
+                    Map.entry("ordersFreeMb", new BigDecimal("4.00")),
+                    Map.entry("systemTablespaceMb", new BigDecimal("150.00")),
+                    Map.entry("existingBinlogMb", new BigDecimal("120.00")),
+                    Map.entry("redundantOrdersIndexCount", 5)
+                );
+            }
+
+            @Override
+            public void executeAtomicReplacement(
+                BigDecimal grossMargin, BigDecimal packagingCost, BigDecimal nightStoreCost,
+                String costNotes, Consumer<String> progressCallback, StreamingPersistenceTask task
+            ) {
+                replacementCalls.incrementAndGet();
+            }
+        };
+
+        AtomicReference<ImportRunEntity> latestSaved = new AtomicReference<>();
+        ImportRunRepository repo = (ImportRunRepository) Proxy.newProxyInstance(
+            ImportRunRepository.class.getClassLoader(),
+            new Class<?>[]{ImportRunRepository.class},
+            (proxy, method, args) -> {
+                if ("save".equals(method.getName())) {
+                    latestSaved.set((ImportRunEntity) args[0]);
+                    return args[0];
+                }
+                if (method.getReturnType().equals(java.util.Optional.class)) {
+                    return java.util.Optional.ofNullable(latestSaved.get());
+                }
+                return null;
+            }
+        );
+
+        DatasetImportService svc = new DatasetImportService(overloadedPersistence, repo, new ObjectMapper());
+        ReflectionTestUtils.setField(svc, "mysqlVolumeLimitMb", 500.0);
+
+        DatabaseStorageFullException ex = assertThrows(
+            DatabaseStorageFullException.class,
+            () -> svc.importFromDirectory(tempRoot)
+        );
+        assertEquals(0, replacementCalls.get(), "Must abort before deleting or modifying existing DB rows");
+        assertTrue(ex.getMessage().contains("500 MB"));
+        assertNotNull(latestSaved.get());
+        assertEquals("FAILED", latestSaved.get().getStatus());
+    }
+
+    @Test
+    void optimizeSchemaDropsRedundantIndexesAndSkipsNonEmptyTables() {
+        List<String> executedDdls = new ArrayList<>();
+        JdbcTemplate stubJdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> queryForList(String sql, Class<T> elementType) throws DataAccessException {
+                return List.of(
+                    elementType.cast("PRIMARY"),
+                    elementType.cast("idx_orders_hourband_status"),
+                    elementType.cast("idx_orders_post_status_night")
+                );
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType) throws DataAccessException {
+                if (sql.contains("@@innodb_file_per_table")) {
+                    return requiredType.cast("1");
+                }
+                if (sql.contains("FROM orders")) {
+                    return requiredType.cast(1); // populated: must NOT alter/risk data
+                }
+                return requiredType.cast(0); // empty: safe to compress & reclaim pages
+            }
+
+            @Override
+            public <T> T queryForObject(String sql, Class<T> requiredType, Object... args) throws DataAccessException {
+                return requiredType.cast("Dynamic");
+            }
+
+            @Override
+            public void execute(String sql) throws DataAccessException {
+                executedDdls.add(sql);
+            }
+        };
+
+        DatasetPersistenceService svc = new DatasetPersistenceService(stubJdbc);
+        var result = svc.optimizeSchemaForStorageWithoutDataLoss();
+
+        assertEquals(List.of("idx_orders_hourband_status"), result.droppedRedundantIndexes());
+        assertFalse(result.compressedEmptyTables().contains("orders"), "Must never alter populated orders table automatically");
+        assertTrue(result.compressedEmptyTables().containsAll(List.of("refunds", "experiment_assignments", "customers")));
+        assertTrue(executedDdls.contains("ALTER TABLE orders DROP INDEX idx_orders_hourband_status"));
+        assertFalse(executedDdls.stream().anyMatch(s -> s.startsWith("ALTER TABLE orders ROW_FORMAT")));
+    }
+
     private void writeMinimalDataset(Path dir) throws Exception {
         Files.writeString(dir.resolve("cost_sheet.json"), """
             {

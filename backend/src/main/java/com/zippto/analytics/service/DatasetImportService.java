@@ -8,6 +8,8 @@ import com.zippto.analytics.exception.DatabaseStorageFullException;
 import com.zippto.analytics.repository.ImportRunRepository;
 import com.zippto.analytics.service.DatasetPersistenceService.AuditLogRow;
 import com.zippto.analytics.service.DatasetPersistenceService.BatchWriter;
+import com.zippto.analytics.service.DatasetPersistenceService.StorageBudgetReport;
+import com.zippto.analytics.service.DatasetPersistenceService.StorageOptimizationResult;
 import jakarta.annotation.PostConstruct;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
@@ -71,6 +73,9 @@ public class DatasetImportService {
 
     @Value("${zippto.dataset.dir:../../data/extracted}")
     private String datasetDir;
+
+    @Value("${zippto.mysql.volume-limit-mb:0}")
+    private double mysqlVolumeLimitMb;
 
     public DatasetImportService(
         DatasetPersistenceService persistenceService,
@@ -234,6 +239,8 @@ public class DatasetImportService {
                 validRiders
             );
 
+            int customerCount = validCustomers.size();
+
             // Release FK sets immediately before database persistence
             validCustomers.clear();
             validRiders.clear();
@@ -260,12 +267,27 @@ public class DatasetImportService {
                 runId, summary, storeNightRows.size(), nightsCovered, storeMeta.nightEnabledStores().size()
             );
 
-            // 4. Atomically stream all CSV files in 500-row batches inside one rollback-safe transaction
-            Map<String, Object> preStorage = persistenceService.inspectStorageSnapshot();
-            if (Boolean.TRUE.equals(preStorage.get("available"))) {
-                log.info("Dataset import {} pre-persistence MySQL storage: allocated={}MB, free={}MB, ordersTotal={}MB (data={}MB, index={}MB)",
-                    runId, preStorage.get("totalAllocatedMb"), preStorage.get("totalFreeMb"),
-                    preStorage.get("ordersTotalMb"), preStorage.get("ordersDataMb"), preStorage.get("ordersIndexMb"));
+            // 4. Optimize MySQL indexes/empty tables without data loss, check storage budget, then persist atomically
+            progressPct.set(62);
+            currentStage.set("CHECKING_MYSQL_STORAGE");
+
+            StorageOptimizationResult opt = persistenceService.optimizeSchemaForStorageWithoutDataLoss();
+            if (!opt.droppedRedundantIndexes().isEmpty() || !opt.compressedEmptyTables().isEmpty()) {
+                log.info("Dataset import {} storage optimization: droppedRedundantIndexes={}, compressedEmptyTables={}",
+                    runId, opt.droppedRedundantIndexes(), opt.compressedEmptyTables());
+            }
+
+            StorageBudgetReport budget = persistenceService.assessPreImportStorageBudget(
+                summary.dedupOrders.size(),
+                summary.dedupRefunds.size(),
+                customerCount,
+                mysqlVolumeLimitMb
+            );
+            if (budget.available()) {
+                log.info("Dataset import {} storage budget: {}", runId, budget.summary());
+                if (mysqlVolumeLimitMb > 0 && !budget.fitsWithinLimit()) {
+                    throw new DatabaseStorageFullException(budget.summary(), null);
+                }
             }
 
             progressPct.set(65);
@@ -333,6 +355,10 @@ public class DatasetImportService {
             running.set(false);
             return getLatestStatus();
 
+        } catch (DatabaseStorageFullException storageEx) {
+            log.error("Dataset import {} aborted due to MySQL storage limit: {}", runId, storageEx.getMessage());
+            markFailed(run, storageEx.getMessage());
+            throw storageEx;
         } catch (IllegalArgumentException ex) {
             log.warn("Dataset import {} rejected during validation: {}", runId, ex.getMessage());
             markFailed(run, ex.getMessage());
@@ -870,13 +896,13 @@ public class DatasetImportService {
                     LocalDate signup = LocalDate.parse(rec.get("signup_date").trim());
                     batch.add(new Object[]{id, city, Date.valueOf(signup)});
                     if (batch.size() >= BATCH_SIZE) {
-                        writer.writeBatch(sql, batch);
+                        writer.writeBatch(sql, batch, DatasetPersistenceService.CUSTOMERS_SQL_TYPES);
                         batch.clear();
                     }
                 }
             }
         }
-        if (!batch.isEmpty()) writer.writeBatch(sql, batch);
+        if (!batch.isEmpty()) writer.writeBatch(sql, batch, DatasetPersistenceService.CUSTOMERS_SQL_TYPES);
     }
 
     private void streamExperimentAssignmentsToDb(Path path, BatchWriter writer) throws IOException {
@@ -892,13 +918,13 @@ public class DatasetImportService {
                     LocalDate assignedAt = LocalDate.parse(rec.get("assigned_at").trim());
                     batch.add(new Object[]{cid, grp, Date.valueOf(assignedAt)});
                     if (batch.size() >= BATCH_SIZE) {
-                        writer.writeBatch(sql, batch);
+                        writer.writeBatch(sql, batch, DatasetPersistenceService.EXPERIMENT_SQL_TYPES);
                         batch.clear();
                     }
                 }
             }
         }
-        if (!batch.isEmpty()) writer.writeBatch(sql, batch);
+        if (!batch.isEmpty()) writer.writeBatch(sql, batch, DatasetPersistenceService.EXPERIMENT_SQL_TYPES);
     }
 
     private void streamOrdersAndRefundsToDb(Path ordersPath, CleaningSummary summary, BatchWriter writer) throws IOException {
@@ -1036,14 +1062,14 @@ public class DatasetImportService {
                 });
 
                 if (refundBatch.size() >= BATCH_SIZE) {
-                    writer.writeBatch(refundSql, refundBatch);
+                    writer.writeBatch(refundSql, refundBatch, DatasetPersistenceService.REFUNDS_SQL_TYPES);
                     refundBatch.clear();
                 }
             }
         }
 
         if (!refundBatch.isEmpty()) {
-            writer.writeBatch(refundSql, refundBatch);
+            writer.writeBatch(refundSql, refundBatch, DatasetPersistenceService.REFUNDS_SQL_TYPES);
             refundBatch.clear();
         }
     }
