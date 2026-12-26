@@ -305,7 +305,7 @@ class DatasetStorageAndRetryTest {
         var report = svc.assessPreImportStorageBudget(325642, 10005, 42000, 500.0);
         assertTrue(report.available());
         assertTrue(report.fitsWithinLimit(), "Compressed 3-composite-index layout should fit within 500 MB");
-        assertTrue(report.estimatedFinalDbMb() < 85.0);
+        assertTrue(report.estimatedFinalDbMb() < 75.0);
         assertTrue(report.estimatedTotalPeakMb() < 350.0);
     }
 

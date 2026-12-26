@@ -251,23 +251,26 @@ public class DatasetPersistenceService {
         boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
         int secondaryIndexes = toInt(snap.get("ordersSecondaryIndexCount"), compressed ? 5 : 10);
         boolean ordersHasExistingData = toBoolean(snap.get("ordersHasRows"));
-        double currentDbMb = toDecimal(snap.get("totalAllocatedMb")).doubleValue()
+        double logicalDbMb = toDecimal(snap.get("totalAllocatedMb")).doubleValue()
             + toDecimal(snap.get("totalFreeMb")).doubleValue();
-        double currentOrdersMb = toDecimal(snap.get("ordersTotalMb")).doubleValue()
-            + toDecimal(snap.get("ordersFreeMb")).doubleValue();
+        double physicalIbdMb = toDecimal(snap.get("physicalTablespaceMb")).doubleValue();
+        double currentDbMb = physicalIbdMb > 0 ? physicalIbdMb : logicalDbMb;
+        double currentOrdersMb = toDecimal(snap.get("ordersPhysicalMb")).doubleValue() > 0
+            ? toDecimal(snap.get("ordersPhysicalMb")).doubleValue()
+            : toDecimal(snap.get("ordersTotalMb")).add(toDecimal(snap.get("ordersFreeMb"))).doubleValue();
 
         double systemTablespaceMb = toDecimal(snap.get("systemTablespaceMb")).doubleValue();
         double existingBinlogMb = toDecimal(snap.get("existingBinlogMb")).doubleValue();
         // MySQL 8 base runtime on Linux: ~29 MB mysql system DB + ~100 MB redo logs if FILES gives partial count
         double baseMySqlOverheadMb = Math.max(130.0, systemTablespaceMb + 100.0);
 
-        // Empirically calibrated per-row bytes on Zippto orders (325,642 rows -> 68 MB compressed/5 idx, 238 MB dynamic/10 idx)
+        // Empirically calibrated on migrated MySQL 8 (orders = 56 MB physical/5 idx compressed vs 248 MB dynamic/10 idx)
         double indexFactor = Math.max(0.65, secondaryIndexes / (compressed ? 5.0 : 10.0));
         double estOrdersMb = compressed
-            ? Math.max(1.0, (incomingOrderRows * 0.000209) * indexFactor)
+            ? Math.max(1.0, (incomingOrderRows * 0.000172) * indexFactor)
             : Math.max(1.0, (incomingOrderRows * 0.000731) * indexFactor);
         double estOtherTablesMb = compressed
-            ? Math.max(1.0, (incomingCustomerRows * 0.00018) + (incomingRefundRows * 0.00012) + 0.5)
+            ? Math.max(1.0, (incomingCustomerRows * 0.00026) + (incomingRefundRows * 0.00015) + 1.0)
             : Math.max(2.0, (incomingCustomerRows * 0.00020) + (incomingRefundRows * 0.00019) + 0.5);
         double estimatedFinalDbMb = round2(estOrdersMb + estOtherTablesMb);
 
@@ -426,14 +429,32 @@ public class DatasetPersistenceService {
                 existingBinlogMb = BigDecimal.valueOf(totalBytes / 1048576.0).setScale(2, RoundingMode.HALF_UP);
             } catch (Exception ignored) {}
 
+            BigDecimal physicalTablespaceMb = BigDecimal.ZERO;
+            BigDecimal ordersPhysicalMb = BigDecimal.ZERO;
+            try {
+                List<Map<String, Object>> spaces = jdbc.queryForList("""
+                    SELECT NAME AS name, ROUND(FILE_SIZE / 1048576, 2) AS fileMb
+                    FROM information_schema.INNODB_TABLESPACES
+                    WHERE NAME LIKE CONCAT(DATABASE(), '/%')
+                """);
+                for (Map<String, Object> sp : spaces) {
+                    BigDecimal fm = toDecimal(sp.get("fileMb"));
+                    physicalTablespaceMb = physicalTablespaceMb.add(fm);
+                    if (String.valueOf(sp.get("name")).endsWith("/orders")) {
+                        ordersPhysicalMb = fm;
+                    }
+                }
+            } catch (Exception ignored) {}
+
             boolean compressed = "Compressed".equalsIgnoreCase(ordersRowFormat);
-            double estCompressedPeakMb = 130.0 + 78.0 + 68.0; // base + compressed DB + insert burst
+            double estCompressedPeakMb = 130.0 + 72.0 + 56.0; // base + compressed DB + insert burst
 
             out.put("available", true);
             out.put("totalDataMb", totalData.setScale(2, RoundingMode.HALF_UP));
             out.put("totalIndexMb", totalIndex.setScale(2, RoundingMode.HALF_UP));
             out.put("totalFreeMb", totalFree.setScale(2, RoundingMode.HALF_UP));
             out.put("totalAllocatedMb", totalData.add(totalIndex).setScale(2, RoundingMode.HALF_UP));
+            out.put("physicalTablespaceMb", physicalTablespaceMb.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersEngine", ordersEngine);
             out.put("ordersRowFormat", ordersRowFormat);
             out.put("ordersHasRows", ordersHasRows);
@@ -444,6 +465,7 @@ public class DatasetPersistenceService {
             out.put("ordersIndexMb", ordersIndex.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersFreeMb", ordersFree.setScale(2, RoundingMode.HALF_UP));
             out.put("ordersTotalMb", ordersData.add(ordersIndex).setScale(2, RoundingMode.HALF_UP));
+            out.put("ordersPhysicalMb", ordersPhysicalMb.setScale(2, RoundingMode.HALF_UP));
             out.put("systemTablespaceMb", systemTablespaceMb.setScale(2, RoundingMode.HALF_UP));
             out.put("existingBinlogMb", existingBinlogMb);
             out.put("innodbFilePerTable", innodbFilePerTable);
