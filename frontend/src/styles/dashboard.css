@@ -1,0 +1,134 @@
+/* 12-Column Grid, Compact Intro Banner & Institutional Surfaces */
+.z-grid-12 {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--space-4);
+  align-items: stretch;
+}
+
+.z-grid-12 > [class*="z-col-"] {
+  display: flex;
+  flex-direction: column;
+}
+
+.z-grid-12 > [class*="z-col-"] > .z-kpi-card,
+.z-grid-12 > [class*="z-col-"] > .z-card {
+  flex: 1 1 auto;
+}
+
+.z-col-3 { grid-column: span 3 / span 3; }
+.z-col-4 { grid-column: span 4 / span 4; }
+.z-col-6 { grid-column: span 6 / span 6; }
+.z-col-8 { grid-column: span 8 / span 8; }
+.z-col-12 { grid-column: span 12 / span 12; }
+
+/* Compact Executive Dashboard Introduction */
+.z-welcome-banner {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-secondary);
+  padding: var(--space-4) var(--space-5);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  transition: background-color var(--transition-theme), border-color var(--transition-theme);
+}
+
+/* Institutional Executive Summary Card */
+.z-decision-panel {
+  border-radius: var(--radius-lg);
+  background-color: var(--decision-bg);
+  border: 1px solid var(--decision-border);
+  color: #F1F5F9;
+  padding: var(--space-5);
+  box-shadow: var(--shadow-xs);
+}
+
+.z-decision-panel .text-cyan-400 {
+  color: #7DA5D8;
+}
+
+.z-decision-panel .z-badge-cyan {
+  background-color: rgba(125, 165, 216, 0.14);
+  color: #B4CEEE;
+  border-color: rgba(125, 165, 216, 0.28);
+}
+
+.z-decision-tile {
+  border-radius: var(--radius-md);
+  background-color: var(--decision-tile-bg);
+  border: 1px solid var(--decision-tile-border);
+  padding: 10px 12px;
+}
+
+/* Authoritative Solid Landing Hero Surface */
+.z-hero {
+  position: relative;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-secondary);
+  padding: var(--space-8);
+  box-shadow: var(--shadow-xs);
+  transition: background-color var(--transition-theme), border-color var(--transition-theme);
+}
+
+.z-hero-grid {
+  display: none;
+}
+
+.z-hero-title {
+  margin: var(--space-3) 0 0;
+  font-size: clamp(1.625rem, 2.4vw, 2.125rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.18;
+  color: var(--text-primary);
+  max-width: 22ch;
+}
+
+.z-hero-desc {
+  margin: var(--space-3) 0 0;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  max-width: 62ch;
+}
+
+.z-tooltip-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.z-tooltip-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 230px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  padding: var(--space-2) var(--space-3);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  box-shadow: var(--shadow-md);
+  z-index: 50;
+  pointer-events: none;
+}
+
+.z-footer {
+  margin-top: var(--space-6);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}

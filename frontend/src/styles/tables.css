@@ -1,0 +1,90 @@
+/* Enterprise Financial Data Tables */
+.z-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-secondary);
+}
+
+.z-table-scroll {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.z-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem; /* 13px */
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.z-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background-color: var(--table-header-bg);
+  color: var(--text-secondary);
+  font-size: 0.6875rem; /* 11px */
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.z-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.z-th-btn:hover {
+  color: var(--text-primary);
+}
+
+.z-table tbody td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  vertical-align: middle;
+}
+
+.z-table tbody tr {
+  transition: background-color var(--transition-fast);
+}
+
+.z-table tbody tr:nth-child(even) {
+  background-color: var(--table-stripe-bg);
+}
+
+.z-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.z-table tbody tr:hover {
+  background-color: var(--table-row-hover);
+}
+
+.z-table tbody tr.is-selected {
+  background-color: var(--accent-primary-soft);
+}
+
+.z-table tbody tr.is-highlight {
+  background-color: var(--bg-tertiary);
+  font-weight: 600;
+}
+
+.z-num {
+  text-align: right;
+}

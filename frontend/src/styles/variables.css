@@ -1,0 +1,89 @@
+:root {
+  /* Enterprise Light Theme Palette */
+  --bg-primary: #F5F6F8;
+  --bg-secondary: #FFFFFF;
+  --bg-tertiary: #F0F2F5;
+  --bg-elevated: #FFFFFF;
+
+  --text-primary: #172033;
+  --text-secondary: #667085;
+  --text-muted: #8B95A5;
+
+  --border-color: #E4E7EC;
+  --border-subtle: #EDF0F4;
+  --border-hover: #CBD5E1;
+
+  --accent-primary: #344F80;
+  --accent-primary-hover: #293F67;
+  --accent-primary-text: #FFFFFF;
+  --accent-primary-soft: rgba(52, 79, 128, 0.08);
+  --accent-secondary: #3978A8;
+  --accent-secondary-soft: rgba(57, 120, 168, 0.10);
+
+  --color-success: #16835D;
+  --color-success-soft: rgba(22, 131, 93, 0.09);
+  --color-warning: #B7791F;
+  --color-warning-soft: rgba(183, 121, 31, 0.10);
+  --color-danger: #C24141;
+  --color-danger-soft: rgba(194, 65, 65, 0.09);
+
+  /* Typography */
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* 4px Enterprise Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Sizing & Radii */
+  --header-height: 64px;
+  --control-height: 40px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-full: 9999px;
+
+  /* Restrained Shadows */
+  --shadow-xs: 0 1px 2px rgba(23, 32, 51, 0.04);
+  --shadow-sm: 0 1px 3px rgba(23, 32, 51, 0.06);
+  --shadow-md: 0 4px 12px rgba(23, 32, 51, 0.08);
+  --shadow-lg: 0 12px 24px rgba(23, 32, 51, 0.12);
+
+  /* Navigation & Controls */
+  --nav-bg: #FFFFFF;
+  --nav-hover-bg: #F5F6F8;
+  --nav-active-bg: rgba(52, 79, 128, 0.07);
+  --input-bg: #FFFFFF;
+  --input-border: #D0D5DD;
+  --table-header-bg: #F9FAFB;
+  --table-stripe-bg: rgba(23, 32, 51, 0.015);
+  --table-row-hover: #F5F6F8;
+
+  /* Chart Tokens */
+  --chart-primary: #344F80;
+  --chart-secondary: #3978A8;
+  --chart-muted: #98A2B3;
+  --chart-muted-light: #CBD5E1;
+  --chart-grid: #EAECF0;
+  --chart-axis: #667085;
+  --chart-tooltip-bg: #FFFFFF;
+  --chart-tooltip-border: #D0D5DD;
+
+  /* Executive Decision Panel */
+  --decision-bg: #172033;
+  --decision-border: #28344B;
+  --decision-tile-bg: rgba(255, 255, 255, 0.05);
+  --decision-tile-border: rgba(255, 255, 255, 0.10);
+
+  /* Transitions */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --transition-fast: 150ms var(--ease-standard);
+  --transition-dropdown: 180ms var(--ease-standard);
+  --transition-theme: 220ms var(--ease-standard);
+}

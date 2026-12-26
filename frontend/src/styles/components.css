@@ -1,0 +1,283 @@
+/* Enterprise Cards, Equal-Height KPI Cards, Buttons, Badges, Tabs, Modals */
+.z-card {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  box-shadow: var(--shadow-xs);
+  transition: background-color var(--transition-theme), border-color var(--transition-fast);
+}
+
+.z-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  margin-bottom: var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.z-kpi-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+  min-height: 132px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4) var(--space-5);
+  box-shadow: var(--shadow-xs);
+  transform: none !important;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.z-kpi-card:hover {
+  border-color: var(--border-hover);
+  background-color: var(--bg-elevated);
+}
+
+.z-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.z-kpi-metric-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.z-kpi-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Badges (Restrained Architectural Tags) */
+.z-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 0.6875rem; /* 11px */
+  font-weight: 500;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.z-badge-neutral {
+  background-color: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border-color: var(--border-color);
+}
+
+.z-badge-positive {
+  background-color: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: rgba(54, 168, 121, 0.25);
+}
+
+.z-badge-negative {
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  border-color: rgba(220, 104, 104, 0.25);
+}
+
+.z-badge-warning {
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+  border-color: rgba(214, 160, 75, 0.28);
+}
+
+.z-badge-info {
+  background-color: var(--accent-primary-soft);
+  color: var(--accent-primary);
+  border-color: rgba(52, 79, 128, 0.22);
+}
+
+.z-badge-cyan {
+  background-color: var(--accent-secondary-soft);
+  color: var(--accent-secondary);
+  border-color: rgba(57, 120, 168, 0.24);
+}
+
+.dark .z-badge-info {
+  border-color: rgba(125, 165, 216, 0.26);
+}
+
+.dark .z-badge-cyan {
+  border-color: rgba(91, 150, 196, 0.26);
+}
+
+/* Enterprise Buttons */
+.z-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem; /* 13px */
+  font-weight: 500;
+  border: 1px solid transparent;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+  white-space: nowrap;
+}
+
+.z-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.z-btn-primary {
+  background-color: var(--accent-primary);
+  color: var(--accent-primary-text);
+}
+
+.z-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-primary-hover);
+}
+
+.z-btn-secondary {
+  background-color: var(--bg-secondary);
+  border-color: var(--input-border);
+  color: var(--text-primary);
+}
+
+.z-btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-tertiary);
+  border-color: var(--border-hover);
+}
+
+.z-btn-danger {
+  background-color: var(--color-danger);
+  color: #FFFFFF;
+}
+
+.z-btn-danger:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+/* Filter Toolbar Control Height Button */
+.z-btn-filter {
+  height: var(--control-height);
+  padding: 0 14px;
+}
+
+/* Tabs */
+.z-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: var(--space-2);
+}
+
+.z-tab {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 0.8125rem; /* 13px */
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.z-tab:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-tertiary);
+}
+
+.z-tab.active {
+  background-color: var(--accent-primary);
+  color: var(--accent-primary-text);
+  font-weight: 600;
+}
+
+.dark .z-tab.active {
+  color: #10151E !important;
+}
+
+/* Modals */
+.z-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background-color: rgba(16, 21, 30, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+}
+
+.z-modal {
+  width: 100%;
+  max-width: 500px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  padding: var(--space-5);
+}
+
+/* Skeletons & States */
+.z-skeleton {
+  background: linear-gradient(90deg, var(--bg-tertiary) 25%, var(--border-subtle) 50%, var(--bg-tertiary) 75%);
+  background-size: 200% 100%;
+  animation: z-shimmer 1.5s infinite linear;
+  border-radius: var(--radius-sm);
+}
+
+.z-empty-state {
+  border: 1px dashed var(--border-color);
+  background-color: var(--bg-secondary);
+  border-radius: var(--radius-lg);
+  padding: var(--space-10) var(--space-6);
+  text-align: center;
+}
+
+.z-error-banner {
+  border: 1px solid rgba(220, 104, 104, 0.35);
+  background-color: var(--color-danger-soft);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  color: var(--color-danger);
+}
+
+.z-callout-warning {
+  border: 1px solid rgba(214, 160, 75, 0.35);
+  background-color: var(--color-warning-soft);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+}
+
+.z-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--space-3);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}

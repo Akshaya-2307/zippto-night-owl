@@ -1,0 +1,137 @@
+/* Responsive Breakpoints: 1920px, 1780px, 1440px, 1280px, 1024px, 768px, 375px */
+
+@media (max-width: 1580px) {
+  .z-filter-inline-secondary {
+    display: none;
+  }
+  .z-filter-popover-toggle {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 1380px) {
+  .z-search-trigger-label,
+  .z-kbd {
+    display: none;
+  }
+  .z-search-trigger {
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+@media (max-width: 1120px) {
+  .z-header-inner {
+    grid-template-columns: auto 1fr auto;
+    gap: var(--space-3);
+  }
+  .z-nav-list {
+    display: none;
+  }
+  .z-mobile-toggle {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 1024px) {
+  .z-main-content {
+    padding: var(--space-4) var(--space-4) var(--space-8);
+  }
+  .z-header-inner,
+  .z-filter-strip {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+  }
+  .z-col-3 {
+    grid-column: span 6 / span 6;
+  }
+  .z-col-4 {
+    grid-column: span 6 / span 6;
+  }
+  .z-col-8 {
+    grid-column: span 12 / span 12;
+  }
+}
+
+@media (max-width: 768px) {
+  .z-col-3,
+  .z-col-4,
+  .z-col-6,
+  .z-col-8 {
+    grid-column: span 12 / span 12;
+  }
+  .z-status-pill {
+    display: none !important;
+  }
+  .z-welcome-banner,
+  .z-hero,
+  .z-decision-panel {
+    padding: var(--space-4);
+  }
+  .z-page-title {
+    font-size: 1.375rem; /* 22px on compact screens */
+  }
+  .z-kpi-value {
+    font-size: 1.5rem; /* 24px on compact screens */
+  }
+  .z-search-input {
+    width: 100%;
+  }
+  .z-mobile-nav-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .z-filter-inner {
+    align-items: stretch;
+  }
+  .z-filter-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 480px) {
+  .z-header-inner {
+    padding: 0 var(--space-3);
+    gap: var(--space-2);
+  }
+  .z-brand-sub {
+    display: none;
+  }
+  .z-filter-strip {
+    padding: var(--space-3);
+  }
+  .z-filter-controls {
+    display: grid;
+    grid-template-columns: 1fr;
+    width: 100%;
+  }
+  .z-filter-controls .z-select,
+  .z-filter-dates,
+  .z-filter-dates .z-input {
+    width: 100%;
+    min-width: 0;
+  }
+  .z-filter-dates {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+  }
+  .z-main-content {
+    padding: var(--space-3) var(--space-3) var(--space-6);
+  }
+  .z-card {
+    padding: var(--space-4);
+  }
+  .z-kpi-card {
+    padding: var(--space-4);
+    min-height: 118px;
+  }
+  .z-mobile-nav-grid {
+    grid-template-columns: 1fr;
+  }
+  .z-popover,
+  .z-filter-popover {
+    width: calc(100vw - 24px);
+    right: -4px;
+  }
+}

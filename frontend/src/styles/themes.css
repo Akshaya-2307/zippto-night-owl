@@ -1,0 +1,57 @@
+/* Professional Dark Palette (#10151E / #171F2B / #1D2939 / #7DA5D8) */
+.dark {
+  --bg-primary: #10151E;
+  --bg-secondary: #171F2B;
+  --bg-tertiary: #1B2432;
+  --bg-elevated: #1D2939;
+
+  --text-primary: #F1F5F9;
+  --text-secondary: #98A2B3;
+  --text-muted: #6C788A;
+
+  --border-color: #303B4B;
+  --border-subtle: #253040;
+  --border-hover: #425166;
+
+  --accent-primary: #7DA5D8;
+  --accent-primary-hover: #91B5E2;
+  --accent-primary-text: #10151E;
+  --accent-primary-soft: rgba(125, 165, 216, 0.13);
+  --accent-secondary: #5B96C4;
+  --accent-secondary-soft: rgba(91, 150, 196, 0.14);
+
+  --color-success: #36A879;
+  --color-success-soft: rgba(54, 168, 121, 0.14);
+  --color-warning: #D6A04B;
+  --color-warning-soft: rgba(214, 160, 75, 0.14);
+  --color-danger: #DC6868;
+  --color-danger-soft: rgba(220, 104, 104, 0.14);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 14px 30px rgba(0, 0, 0, 0.52);
+
+  --nav-bg: #171F2B;
+  --nav-hover-bg: #1D2939;
+  --nav-active-bg: rgba(125, 165, 216, 0.12);
+  --input-bg: #10151E;
+  --input-border: #303B4B;
+  --table-header-bg: #1D2939;
+  --table-stripe-bg: rgba(255, 255, 255, 0.018);
+  --table-row-hover: rgba(125, 165, 216, 0.08);
+
+  --chart-primary: #7DA5D8;
+  --chart-secondary: #5B96C4;
+  --chart-muted: #6C788A;
+  --chart-muted-light: #354254;
+  --chart-grid: #253040;
+  --chart-axis: #98A2B3;
+  --chart-tooltip-bg: #1D2939;
+  --chart-tooltip-border: #303B4B;
+
+  --decision-bg: #171F2B;
+  --decision-border: #303B4B;
+  --decision-tile-bg: #1D2939;
+  --decision-tile-border: #303B4B;
+}

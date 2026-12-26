@@ -1,0 +1,28 @@
+# Dependencies & build artifacts
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+target/
+**/target/
+*.class
+*.jar
+*.war
+*.log
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+application-local.properties
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+
+# Dataset archives (avoid duplicate large zips in git)
+*.zip
+data/raw/*.zip
