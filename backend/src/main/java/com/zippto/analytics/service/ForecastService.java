@@ -1,6 +1,7 @@
 package com.zippto.analytics.service;
 
 import org.apache.commons.math3.stat.regression.SimpleRegression;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -20,12 +21,23 @@ import java.util.*;
 public class ForecastService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public ForecastService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> forecastNightDemand(String city) {
+        String key = (city == null || city.isBlank()) ? "ALL" : city.trim();
+        return AnalyticsCacheService.cached(analyticsCache, "forecast:night", key, () -> computeForecastNightDemand(city));
+    }
+
+    private Map<String, Object> computeForecastNightDemand(String city) {
         boolean filterCity = city != null && !city.isBlank() && !"ALL".equalsIgnoreCase(city);
         String sql = """
             SELECT operating_date AS dt, COUNT(*) AS orders, ROUND(SUM(gmv), 2) AS gmv

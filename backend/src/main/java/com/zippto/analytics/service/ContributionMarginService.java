@@ -2,12 +2,14 @@ package com.zippto.analytics.service;
 
 import com.zippto.analytics.analytics.SqlFilterBuilder;
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Unit economics & contribution margin engine using exact cost_sheet.json formula:
@@ -22,9 +24,15 @@ import java.util.*;
 public class ContributionMarginService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public ContributionMarginService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
+    }
+
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
     }
 
     public Map<String, BigDecimal> getCostConfig() {
@@ -48,6 +56,11 @@ public class ContributionMarginService {
     }
 
     public Map<String, Object> getContributionMarginSummary(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cm:summary", key, () -> computeContributionMarginSummary(filter));
+    }
+
+    private Map<String, Object> computeContributionMarginSummary(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -55,9 +68,8 @@ public class ContributionMarginService {
             ? " JOIN experiment_assignments ea ON ea.customer_id = o.customer_id "
             : "";
 
-        BigDecimal storeNightCost = computeStoreNightFixedCost(filter);
-
-        List<Map<String, Object>> segRows = jdbc.queryForList("""
+        CompletableFuture<BigDecimal> fixedFut = CompletableFuture.supplyAsync(() -> computeStoreNightFixedCost(filter));
+        CompletableFuture<List<Map<String, Object>>> segFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT
                 o.is_night AS isNight,
                 CASE WHEN o.is_night = 1 THEN 'NIGHT' ELSE 'DAY' END AS segment,
@@ -68,15 +80,21 @@ public class ContributionMarginService {
                 ROUND(COALESCE(SUM(cfg.gross_margin_on_goods * (o.gmv - o.discount) + o.delivery_fee), 0), 2) AS netRevenue,
                 ROUND(COALESCE(SUM(rc.rider_cost_per_order), 0), 2) AS riderCost,
                 ROUND(COALESCE(SUM(cfg.packaging_cost_per_order), 0), 2) AS packagingCost,
-                ROUND(COALESCE(SUM(r.refund_amount), 0), 2) AS refunds
+                ROUND(COALESCE(SUM(r.refund_amount), 0), 2) AS refunds,
+                COALESCE(SUM(CASE WHEN o.is_on_time = 1 THEN 1 ELSE 0 END), 0) AS onTimeOrders
             FROM orders o
             CROSS JOIN (SELECT gross_margin_on_goods, packaging_cost_per_order FROM packaging_costs WHERE config_key = 'default') cfg
             JOIN rider_costs rc ON rc.hour = o.order_hour
             LEFT JOIN refunds r ON r.order_id = o.order_id
-        """ + expJoin + where + " GROUP BY o.is_night ORDER BY o.is_night DESC", params.toArray());
+        """ + expJoin + where + " GROUP BY o.is_night ORDER BY o.is_night DESC", params.toArray()));
+
+        BigDecimal storeNightCost = fixedFut.join();
+        List<Map<String, Object>> segRows = segFut.join();
 
         long totalOrders = 0;
+        long totalOnTime = 0;
         BigDecimal totalGmv = BigDecimal.ZERO;
+        BigDecimal totalRefunds = BigDecimal.ZERO;
         BigDecimal totalDiscounts = BigDecimal.ZERO;
         BigDecimal totalFees = BigDecimal.ZERO;
         BigDecimal totalNetRev = BigDecimal.ZERO;
@@ -93,7 +111,9 @@ public class ContributionMarginService {
         for (Map<String, Object> row : segRows) {
             boolean isNight = OrderAnalyticsService.toLong(row.get("isNight")) == 1;
             long orders = OrderAnalyticsService.toLong(row.get("orders"));
+            long onTimeOrders = OrderAnalyticsService.toLong(row.get("onTimeOrders"));
             BigDecimal gmv = OrderAnalyticsService.toBd(row.get("gmv"));
+            BigDecimal refunds = OrderAnalyticsService.toBd(row.get("refunds"));
             BigDecimal discounts = OrderAnalyticsService.toBd(row.get("discounts"));
             BigDecimal fees = OrderAnalyticsService.toBd(row.get("deliveryFees"));
             BigDecimal netRev = OrderAnalyticsService.toBd(row.get("netRevenue"));
@@ -107,6 +127,7 @@ public class ContributionMarginService {
             Map<String, Object> s = new LinkedHashMap<>();
             s.put("segment", isNight ? "NIGHT" : "DAY");
             s.put("orders", orders);
+            s.put("onTimeOrders", onTimeOrders);
             s.put("gmv", round2(gmv));
             s.put("discounts", round2(discounts));
             s.put("deliveryFees", round2(fees));
@@ -117,12 +138,14 @@ public class ContributionMarginService {
             s.put("contributionMargin", round2(cm));
             s.put("marginPerOrder", cmPerOrder);
             s.put("marginBeforeFixedPerOrder", cmPreFixedPerOrder);
-            s.put("refunds", round2(OrderAnalyticsService.toBd(row.get("refunds"))));
+            s.put("refunds", round2(refunds));
             s.put("isProfitable", cm.compareTo(BigDecimal.ZERO) > 0);
             segments.add(s);
 
             totalOrders += orders;
+            totalOnTime += onTimeOrders;
             totalGmv = totalGmv.add(gmv);
+            totalRefunds = totalRefunds.add(refunds);
             totalDiscounts = totalDiscounts.add(discounts);
             totalFees = totalFees.add(fees);
             totalNetRev = totalNetRev.add(netRev);
@@ -148,7 +171,9 @@ public class ContributionMarginService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("segments", segments);
         out.put("totalOrders", totalOrders);
+        out.put("totalOnTimeOrders", totalOnTime);
         out.put("totalGmv", round2(totalGmv));
+        out.put("totalRefunds", round2(totalRefunds));
         out.put("totalDiscounts", round2(totalDiscounts));
         out.put("totalDeliveryFees", round2(totalFees));
         out.put("totalNetRevenue", round2(totalNetRev));
@@ -167,6 +192,11 @@ public class ContributionMarginService {
     }
 
     public List<Map<String, Object>> getMarginByCity(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cm:byCity", key, () -> computeMarginByCity(filter));
+    }
+
+    private List<Map<String, Object>> computeMarginByCity(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -174,7 +204,7 @@ public class ContributionMarginService {
             ? " JOIN experiment_assignments ea ON ea.customer_id = o.customer_id "
             : "";
 
-        List<Map<String, Object>> rows = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> rowsFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT
                 o.city,
                 COUNT(*) AS orders,
@@ -202,10 +232,9 @@ public class ContributionMarginService {
             CROSS JOIN (SELECT gross_margin_on_goods, packaging_cost_per_order FROM packaging_costs WHERE config_key = 'default') cfg
             JOIN rider_costs rc ON rc.hour = o.order_hour
             LEFT JOIN refunds r ON r.order_id = o.order_id
-        """ + expJoin + where + " GROUP BY o.city ORDER BY gmv DESC", params.toArray());
+        """ + expJoin + where + " GROUP BY o.city ORDER BY gmv DESC", params.toArray()));
 
-        // Customer repeat rate per city within the same filter
-        List<Map<String, Object>> repeatRows = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> repFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT city,
                    COUNT(*) AS uniqueCustomers,
                    SUM(CASE WHEN cnt >= 2 THEN 1 ELSE 0 END) AS repeatCustomers,
@@ -213,14 +242,19 @@ public class ContributionMarginService {
             FROM (
                 SELECT o.city, o.customer_id, COUNT(*) AS cnt
                 FROM orders o
-        """ + expJoin + where + " GROUP BY o.city, o.customer_id) t GROUP BY city", params.toArray());
+        """ + expJoin + where + " GROUP BY o.city, o.customer_id) t GROUP BY city", params.toArray()));
+
+        CompletableFuture<Map<String, BigDecimal>> fixedFut = CompletableFuture.supplyAsync(() -> getStoreNightCostByCity(filter));
+
+        List<Map<String, Object>> rows = rowsFut.join();
+        List<Map<String, Object>> repeatRows = repFut.join();
 
         Map<String, Map<String, Object>> repeatByCity = new HashMap<>();
         for (Map<String, Object> rr : repeatRows) {
             repeatByCity.put((String) rr.get("city"), rr);
         }
 
-        Map<String, BigDecimal> cityFixed = getStoreNightCostByCity(filter);
+        Map<String, BigDecimal> cityFixed = fixedFut.join();
 
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> r : rows) {
@@ -284,6 +318,11 @@ public class ContributionMarginService {
     }
 
     public Map<String, Object> getMarginByHour(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cm:byHour", key, () -> computeMarginByHour(filter));
+    }
+
+    private Map<String, Object> computeMarginByHour(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -380,6 +419,11 @@ public class ContributionMarginService {
     }
 
     public List<Map<String, Object>> getMarginByStore(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cm:byStore", key, () -> computeMarginByStore(filter));
+    }
+
+    private List<Map<String, Object>> computeMarginByStore(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);

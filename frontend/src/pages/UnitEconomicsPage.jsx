@@ -5,7 +5,7 @@ import {
 import { SlidersHorizontal, Moon, Sun, Building2, IndianRupee } from 'lucide-react'
 import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
-import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
+import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader, SectionSkeleton } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
 import { DataTable } from '../components/DataTable'
 import { fmtNumber, fmtInr, fmtInrCompact } from '../utils/format'
@@ -13,10 +13,11 @@ import { fmtNumber, fmtInr, fmtInrCompact } from '../utils/format'
 export default function UnitEconomicsPage() {
   const { filters, resetFilters } = useFilters()
   const [cm, setCm] = useState(null)
-  const [byHour, setByHour] = useState({ byHour: [], byHourBand: [] })
-  const [byCity, setByCity] = useState([])
-  const [byStore, setByStore] = useState([])
+  const [byHour, setByHour] = useState(null)
+  const [byCity, setByCity] = useState(null)
+  const [byStore, setByStore] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
 
   const [sim, setSim] = useState({
@@ -27,28 +28,40 @@ export default function UnitEconomicsPage() {
     storeCostChangePct: 0,
     city: 'ALL',
   })
+  const [debouncedSim, setDebouncedSim] = useState(sim)
   const [simResult, setSimResult] = useState(null)
   const [simError, setSimError] = useState(null)
   const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async (signal) => {
-    setLoading(true); setError(null)
-    try {
-      const [a, b, c, s] = await Promise.all([
-        zipptoApi.getContributionMargin(filters, signal),
-        zipptoApi.getMarginByHour(filters, signal),
-        zipptoApi.getMarginByCity(filters, signal),
-        zipptoApi.getMarginByStore(filters, signal),
-      ])
-      if (signal?.aborted) return
-      setCm(a); setByHour(b); setByCity(c); setByStore(s)
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    } catch (e) {
-      if (isAbortError(e)) return
-      setError(e?.response?.data?.message || e.message)
-    } finally {
-      if (!signal?.aborted) setLoading(false)
-    }
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSim(sim), 150)
+    return () => clearTimeout(t)
+  }, [JSON.stringify(sim)])
+
+  const load = (signal) => {
+    if (!cm) setLoading(true)
+    setRefreshing(true)
+    setError(null)
+    // Priority 1: Core Contribution Margin KPIs + Waterfall + P&L unlock immediately
+    const pCm = zipptoApi.getContributionMargin(filters, signal)
+      .then(a => {
+        if (signal?.aborted) return
+        setCm(a)
+        setLoading(false)
+        setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+      })
+      .catch(e => {
+        if (!isAbortError(e)) { setError(e?.response?.data?.message || e.message); setLoading(false) }
+      })
+
+    // Priority 2 & 3: Hourly, City, and Store breakdowns load independently in place
+    const pHour = zipptoApi.getMarginByHour(filters, signal).then(b => { if (!signal?.aborted) setByHour(b) }).catch(() => {})
+    const pCity = zipptoApi.getMarginByCity(filters, signal).then(c => { if (!signal?.aborted) setByCity(c) }).catch(() => {})
+    const pStore = zipptoApi.getMarginByStore(filters, signal).then(s => { if (!signal?.aborted) setByStore(s) }).catch(() => {})
+
+    Promise.allSettled([pCm, pHour, pCity, pStore]).then(() => {
+      if (!signal?.aborted) setRefreshing(false)
+    })
   }
 
   useEffect(() => {
@@ -60,17 +73,21 @@ export default function UnitEconomicsPage() {
   useEffect(() => {
     const controller = new AbortController()
     setSimError(null)
-    zipptoApi.runWhatIf(sim, controller.signal)
+    zipptoApi.runWhatIf(debouncedSim, controller.signal)
       .then(res => { if (!controller.signal.aborted) setSimResult(res) })
       .catch(e => { if (!isAbortError(e)) setSimError(e?.response?.data?.message || e.message) })
     return () => controller.abort()
-  }, [JSON.stringify(sim)])
+  }, [JSON.stringify(debouncedSim)])
 
-  if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={() => load()} />
+  if (loading && !cm) return <LoadingState label="Loading Unit Economics P&L..." />
+  if (error && !cm) return <ErrorState message={error} onRetry={() => load()} />
   if (!cm || cm.totalOrders === 0) {
     return <EmptyState title="No unit economics data matches the current filters" onAction={resetFilters} />
   }
+
+  const cityRows = byCity || []
+  const storeRows = byStore || []
+  const hourData = byHour || { byHour: [], byHourBand: [] }
 
   const nightSeg = cm?.segments?.find(s => s.segment === 'NIGHT') || {}
   const daySeg = cm?.segments?.find(s => s.segment === 'DAY') || {}
@@ -109,7 +126,7 @@ export default function UnitEconomicsPage() {
       <PageHeader
         title="Unit Economics & Financial Waterfall"
         subtitle={`${cm?.formula} — ${cm?.allocationMethod}`}
-        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
+        badge={refreshing ? <span className="z-badge z-badge-info">Updating…</span> : (lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null)}
       />
 
       <StaggerGrid>
@@ -220,20 +237,24 @@ export default function UnitEconomicsPage() {
           <div className="z-col-4">
             <ChartCard title="City-Wise Night Margin / Order" subtitle="Includes ₹2,300/store-night fixed allocation">
               <div className="z-chart-box-sm">
+                {byCity === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={[...byCity].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder))}>
+                  <BarChart data={[...cityRows].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder))}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="city" />
                     <YAxis tickFormatter={v => `₹${v}`} />
                     <Tooltip formatter={v => fmtInr(v, 2)} />
                     <ReferenceLine y={0} stroke="var(--chart-axis)" />
                     <Bar dataKey="nightMarginPerOrder" name="Night CM / Order" radius={[4, 4, 0, 0]} animationDuration={600}>
-                      {[...byCity].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder)).map(c => (
+                      {[...cityRows].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder)).map(c => (
                         <Cell key={c.city} fill={Number(c.nightMarginPerOrder) < 0 ? 'var(--color-danger)' : 'var(--color-success)'} />
                       ))}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -241,20 +262,24 @@ export default function UnitEconomicsPage() {
           <div className="z-col-4">
             <ChartCard title="Hour Band Profitability (CM / Order)" subtitle="Fixed cost split across 4 night hours (₹575/hr)">
               <div className="z-chart-box-sm">
+                {byHour === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={byHour.byHourBand || []}>
+                  <BarChart data={hourData.byHourBand || []}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="hourBand" />
                     <YAxis tickFormatter={v => `₹${v}`} />
                     <Tooltip formatter={v => fmtInr(v, 2)} />
                     <ReferenceLine y={0} stroke="var(--chart-axis)" />
                     <Bar dataKey="marginPerOrder" name="CM / Order" radius={[4, 4, 0, 0]} animationDuration={600}>
-                      {(byHour.byHourBand || []).map(b => (
+                      {(hourData.byHourBand || []).map(b => (
                         <Cell key={b.hourBand} fill={Number(b.marginPerOrder) < 0 ? 'var(--color-danger)' : 'var(--color-success)'} />
                       ))}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -262,20 +287,24 @@ export default function UnitEconomicsPage() {
           <div className="z-col-4">
             <ChartCard title="Hourly Margin / Order (00–23 IST)" subtitle="Granular 24-hour unit margin">
               <div className="z-chart-box-sm">
+                {byHour === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={byHour.byHour || []}>
+                  <BarChart data={hourData.byHour || []}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="hour" tickFormatter={h => `${String(h).padStart(2, '0')}h`} />
                     <YAxis tickFormatter={v => `₹${v}`} />
                     <Tooltip formatter={v => fmtInr(v, 2)} />
                     <ReferenceLine y={0} stroke="var(--chart-axis)" />
                     <Bar dataKey="marginPerOrder" name="CM / Order" animationDuration={600}>
-                      {(byHour.byHour || []).map(h => (
+                      {(hourData.byHour || []).map(h => (
                         <Cell key={h.hour} fill={Number(h.marginPerOrder) < 0 ? 'var(--color-danger)' : 'var(--chart-primary)'} />
                       ))}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -286,7 +315,7 @@ export default function UnitEconomicsPage() {
         <ChartCard title="Store-Wise Profitability" subtitle="Searchable, sortable, and paginated store unit economics">
           <DataTable
             rowKey="storeId"
-            rows={byStore}
+            rows={storeRows}
             searchable
             searchPlaceholder="Filter stores by ID or city..."
             pageSize={10}
@@ -337,7 +366,7 @@ export default function UnitEconomicsPage() {
                 <label className="block text-xs font-medium mb-1.5" style={{ color: 'var(--text-secondary)' }}>Target City</label>
                 <select value={sim.city} onChange={e => setSim(s => ({ ...s, city: e.target.value }))} className="z-select w-full">
                   <option value="ALL">All 4 Cities</option>
-                  {byCity.map(c => <option key={c.city} value={c.city}>{c.city}</option>)}
+                  {cityRows.map(c => <option key={c.city} value={c.city}>{c.city}</option>)}
                 </select>
               </div>
             </div>

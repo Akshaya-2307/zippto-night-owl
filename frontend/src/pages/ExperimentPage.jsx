@@ -5,7 +5,7 @@ import {
 import { CheckCircle2, AlertTriangle, Scale, FlaskConical, TrendingUp } from 'lucide-react'
 import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
-import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
+import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader, SectionSkeleton } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
 import { DataTable } from '../components/DataTable'
 import { fmtNumber, fmtInr, fmtPct } from '../utils/format'
@@ -13,33 +13,40 @@ import { fmtNumber, fmtInr, fmtPct } from '../utils/format'
 export default function ExperimentPage() {
   const { filters, resetFilters } = useFilters()
   const [summary, setSummary] = useState(null)
-  const [cityEffects, setCityEffects] = useState([])
+  const [cityEffects, setCityEffects] = useState(null)
   const [rand, setRand] = useState(null)
-  const [weekly, setWeekly] = useState([])
+  const [weekly, setWeekly] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
   const [lastUpdated, setLastUpdated] = useState(null)
 
   const cityParam = filters.city === 'ALL' ? null : filters.city
 
-  const load = async (signal) => {
-    setLoading(true); setError(null)
-    try {
-      const [s, ce, r, w] = await Promise.all([
-        zipptoApi.getExperimentSummary(cityParam, signal),
-        zipptoApi.getExperimentByCity(signal),
-        zipptoApi.getRandomizationCheck(signal),
-        zipptoApi.getWeeklyExperimentEffect(cityParam, signal),
-      ])
-      if (signal?.aborted) return
-      setSummary(s); setCityEffects(ce); setRand(r); setWeekly(w)
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    } catch (e) {
-      if (isAbortError(e)) return
-      setError(e?.response?.data?.message || e.message)
-    } finally {
-      if (!signal?.aborted) setLoading(false)
-    }
+  const load = (signal) => {
+    if (!summary) setLoading(true)
+    setRefreshing(true)
+    setError(null)
+    // Priority 1: Primary ITT summary unlocks KPIs & significance table immediately
+    const pSum = zipptoApi.getExperimentSummary(cityParam, signal)
+      .then(s => {
+        if (signal?.aborted) return
+        setSummary(s)
+        setLoading(false)
+        setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+      })
+      .catch(e => {
+        if (!isAbortError(e)) { setError(e?.response?.data?.message || e.message); setLoading(false) }
+      })
+
+    // Priority 2: Independent city, balance, and weekly breakdown charts
+    const pCity = zipptoApi.getExperimentByCity(signal).then(ce => { if (!signal?.aborted) setCityEffects(ce) }).catch(() => {})
+    const pRand = zipptoApi.getRandomizationCheck(signal).then(r => { if (!signal?.aborted) setRand(r) }).catch(() => {})
+    const pWeek = zipptoApi.getWeeklyExperimentEffect(cityParam, signal).then(w => { if (!signal?.aborted) setWeekly(w) }).catch(() => {})
+
+    Promise.allSettled([pSum, pCity, pRand, pWeek]).then(() => {
+      if (!signal?.aborted) setRefreshing(false)
+    })
   }
 
   useEffect(() => {
@@ -48,11 +55,14 @@ export default function ExperimentPage() {
     return () => controller.abort()
   }, [cityParam])
 
-  if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={() => load()} />
+  if (loading && !summary) return <LoadingState label="Loading ITT experiment metrics..." />
+  if (error && !summary) return <ErrorState message={error} onRetry={() => load()} />
   if (!summary || summary.error) {
     return <EmptyState title="Experiment data not available" description={summary?.error} onAction={resetFilters} />
   }
+
+  const cityEffectRows = cityEffects || []
+  const weeklyRows = weekly || []
 
   const t = summary?.groups?.free_delivery || {}
   const c = summary?.groups?.control || {}
@@ -68,7 +78,7 @@ export default function ExperimentPage() {
       errHigh: Math.max(0, Number(main.ci95High || 0) - Number(main.diff || 0)),
       ciRange: `[${main.ci95Low}, ${main.ci95High}]`,
     },
-    ...cityEffects.map(ce => ({
+    ...cityEffectRows.map(ce => ({
       scope: ce.city,
       effect: Number(ce.absoluteEffect || 0),
       errLow: Math.max(0, Number(ce.absoluteEffect || 0) - Number(ce.ci95Low || 0)),
@@ -85,7 +95,7 @@ export default function ExperimentPage() {
         badge={
           <div className="flex items-center gap-2 flex-wrap">
             <span className="z-badge z-badge-cyan">Intention-to-Treat · Scope: {summary?.city}</span>
-            {lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>}
+            {refreshing ? <span className="z-badge z-badge-info">Updating…</span> : (lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>)}
           </div>
         }
       />
@@ -223,8 +233,11 @@ export default function ExperimentPage() {
           <div className="z-col-6">
             <ChartCard title="Weekly Novelty & Sustained Lift (Weeks 9–16)" subtitle="Tracks night orders per assigned user and relative lift % over 8 weeks">
               <div className="z-chart-box">
+                {weekly === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={weekly}>
+                  <ComposedChart data={weeklyRows}>
                     <CartesianGrid strokeDasharray="3 3" />
                     <XAxis dataKey="weekNumber" tickFormatter={w => `W${w}`} />
                     <YAxis yAxisId="left" />
@@ -236,6 +249,7 @@ export default function ExperimentPage() {
                     <Line yAxisId="right" type="monotone" dataKey="liftPct" name="Relative Lift %" stroke="var(--chart-secondary)" strokeWidth={2.5} />
                   </ComposedChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -246,7 +260,7 @@ export default function ExperimentPage() {
         <ChartCard title="City-Level Treatment Effects (ITT)" subtitle="Order lift and variable margin delta per assigned user across all 4 cities">
           <DataTable
             rowKey="city"
-            rows={cityEffects}
+            rows={cityEffectRows}
             columns={[
               { key: 'city', label: 'City', cellClass: 'font-semibold' },
               { key: 'treatmentUsers', label: 'Users (T / C)', align: 'right', render: ce => `${fmtNumber(ce.treatmentUsers)} / ${fmtNumber(ce.controlUsers)}` },

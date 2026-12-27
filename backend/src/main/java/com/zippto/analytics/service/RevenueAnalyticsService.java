@@ -2,6 +2,7 @@ package com.zippto.analytics.service;
 
 import com.zippto.analytics.analytics.SqlFilterBuilder;
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -11,12 +12,23 @@ import java.util.*;
 public class RevenueAnalyticsService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public RevenueAnalyticsService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getGmvAnalytics(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "rev:gmv", key, () -> computeGmvAnalytics(filter));
+    }
+
+    private Map<String, Object> computeGmvAnalytics(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -62,6 +74,11 @@ public class RevenueAnalyticsService {
     }
 
     public Map<String, Object> getAovAnalytics(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "rev:aov", key, () -> computeAovAnalytics(filter));
+    }
+
+    private Map<String, Object> computeAovAnalytics(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -96,6 +113,11 @@ public class RevenueAnalyticsService {
     }
 
     public Map<String, Object> getRefundAnalytics(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "rev:refunds", key, () -> computeRefundAnalytics(filter));
+    }
+
+    private Map<String, Object> computeRefundAnalytics(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);

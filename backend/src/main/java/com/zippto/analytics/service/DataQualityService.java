@@ -1,10 +1,12 @@
 package com.zippto.analytics.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 public class DataQualityService {
@@ -13,6 +15,7 @@ public class DataQualityService {
     private final DatasetImportService importService;
     private final DatasetPersistenceService persistenceService;
     private final ObjectMapper objectMapper;
+    private AnalyticsCacheService analyticsCache;
 
     public DataQualityService(
         JdbcTemplate jdbc,
@@ -26,45 +29,76 @@ public class DataQualityService {
         this.objectMapper = objectMapper;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getSummary() {
-        Map<String, Object> status = importService.getLatestStatus();
-        Map<String, Object> out = new LinkedHashMap<>(status);
+        if (importService != null && importService.isRunning()) {
+            return computeSummary();
+        }
+        return AnalyticsCacheService.cached(analyticsCache, "dq:summary", "latest", this::computeSummary);
+    }
 
-        // Live DB row counts for reconciliation verification
-        out.put("dbCustomers", count("SELECT COUNT(*) FROM customers"));
-        out.put("dbStores", count("SELECT COUNT(*) FROM stores"));
-        out.put("dbNightEnabledStores", count("SELECT COUNT(*) FROM stores WHERE night_enabled = 1"));
-        out.put("dbRiders", count("SELECT COUNT(*) FROM riders"));
-        out.put("dbOrdersTotal", count("SELECT COUNT(*) FROM orders"));
-        out.put("dbDeliveredOrders", count("SELECT COUNT(*) FROM orders WHERE status = 'DELIVERED'"));
-        out.put("dbPreLaunchDelivered", count("SELECT COUNT(*) FROM orders WHERE status = 'DELIVERED' AND is_post_launch = 0"));
-        out.put("dbPostLaunchDelivered", count("SELECT COUNT(*) FROM orders WHERE status = 'DELIVERED' AND is_post_launch = 1"));
-        out.put("dbPostLaunchNightDelivered", count("SELECT COUNT(*) FROM orders WHERE status = 'DELIVERED' AND is_post_launch = 1 AND is_night = 1"));
-        out.put("dbPostLaunchDayDelivered", count("SELECT COUNT(*) FROM orders WHERE status = 'DELIVERED' AND is_post_launch = 1 AND is_night = 0"));
-        out.put("dbCancelledOrders", count("SELECT COUNT(*) FROM orders WHERE status = 'CANCELLED'"));
-        out.put("dbRefunds", count("SELECT COUNT(*) FROM refunds"));
-        out.put("dbStoreNightCostRows", count("SELECT COUNT(*) FROM store_night_costs"));
-        out.put("dbZeroOrderStoreNights", count("SELECT COUNT(*) FROM store_night_costs WHERE order_count = 0"));
-
-        // Raw vs clean city comparison
-        List<Map<String, Object>> cityCorrections = jdbc.queryForList("""
+    private Map<String, Object> computeSummary() {
+        CompletableFuture<Map<String, Object>> statusFut = CompletableFuture.supplyAsync(importService::getLatestStatus);
+        // Consolidate all 7 orders counts into 1 conditional scan + dim counts + breakdowns in parallel
+        CompletableFuture<Map<String, Object>> orderAggFut = CompletableFuture.supplyAsync(() -> jdbc.queryForMap("""
+            SELECT
+                COUNT(*) AS dbOrdersTotal,
+                COALESCE(SUM(CASE WHEN status = 'DELIVERED' THEN 1 ELSE 0 END), 0) AS dbDeliveredOrders,
+                COALESCE(SUM(CASE WHEN status = 'DELIVERED' AND is_post_launch = 0 THEN 1 ELSE 0 END), 0) AS dbPreLaunchDelivered,
+                COALESCE(SUM(CASE WHEN status = 'DELIVERED' AND is_post_launch = 1 THEN 1 ELSE 0 END), 0) AS dbPostLaunchDelivered,
+                COALESCE(SUM(CASE WHEN status = 'DELIVERED' AND is_post_launch = 1 AND is_night = 1 THEN 1 ELSE 0 END), 0) AS dbPostLaunchNightDelivered,
+                COALESCE(SUM(CASE WHEN status = 'DELIVERED' AND is_post_launch = 1 AND is_night = 0 THEN 1 ELSE 0 END), 0) AS dbPostLaunchDayDelivered,
+                COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS dbCancelledOrders
+            FROM orders
+        """));
+        CompletableFuture<Map<String, Object>> dimAggFut = CompletableFuture.supplyAsync(() -> jdbc.queryForMap("""
+            SELECT
+                (SELECT COUNT(*) FROM customers) AS dbCustomers,
+                (SELECT COUNT(*) FROM stores) AS dbStores,
+                (SELECT COUNT(*) FROM stores WHERE night_enabled = 1) AS dbNightEnabledStores,
+                (SELECT COUNT(*) FROM riders) AS dbRiders,
+                (SELECT COUNT(*) FROM refunds) AS dbRefunds,
+                (SELECT COUNT(*) FROM store_night_costs) AS dbStoreNightCostRows,
+                (SELECT COUNT(*) FROM store_night_costs WHERE order_count = 0) AS dbZeroOrderStoreNights
+        """));
+        CompletableFuture<List<Map<String, Object>>> cityFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT raw_city AS rawCity, city AS canonicalCity, COUNT(*) AS orderCount
             FROM orders
             WHERE raw_city <> city
             GROUP BY raw_city, city
             ORDER BY orderCount DESC
-        """);
-        out.put("cityVariantBreakdown", cityCorrections);
-
-        // UTC vs IST breakdown in cleaned orders
-        List<Map<String, Object>> srcBreakdown = jdbc.queryForList("""
+        """));
+        CompletableFuture<List<Map<String, Object>>> srcFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT source_system AS sourceSystem, was_utc AS wasUtc, COUNT(*) AS rowCount
             FROM orders
             GROUP BY source_system, was_utc
-        """);
-        out.put("sourceSystemBreakdown", srcBreakdown);
-        out.put("storageDiagnostics", persistenceService.inspectStorageSnapshot());
+        """));
+        CompletableFuture<Map<String, Object>> storageFut = CompletableFuture.supplyAsync(persistenceService::inspectStorageSnapshot);
 
+        Map<String, Object> out = new LinkedHashMap<>(statusFut.join());
+        Map<String, Object> orderAgg = orderAggFut.join();
+        Map<String, Object> dimAgg = dimAggFut.join();
+        out.put("dbCustomers", OrderAnalyticsService.toLong(dimAgg.get("dbCustomers")));
+        out.put("dbStores", OrderAnalyticsService.toLong(dimAgg.get("dbStores")));
+        out.put("dbNightEnabledStores", OrderAnalyticsService.toLong(dimAgg.get("dbNightEnabledStores")));
+        out.put("dbRiders", OrderAnalyticsService.toLong(dimAgg.get("dbRiders")));
+        out.put("dbOrdersTotal", OrderAnalyticsService.toLong(orderAgg.get("dbOrdersTotal")));
+        out.put("dbDeliveredOrders", OrderAnalyticsService.toLong(orderAgg.get("dbDeliveredOrders")));
+        out.put("dbPreLaunchDelivered", OrderAnalyticsService.toLong(orderAgg.get("dbPreLaunchDelivered")));
+        out.put("dbPostLaunchDelivered", OrderAnalyticsService.toLong(orderAgg.get("dbPostLaunchDelivered")));
+        out.put("dbPostLaunchNightDelivered", OrderAnalyticsService.toLong(orderAgg.get("dbPostLaunchNightDelivered")));
+        out.put("dbPostLaunchDayDelivered", OrderAnalyticsService.toLong(orderAgg.get("dbPostLaunchDayDelivered")));
+        out.put("dbCancelledOrders", OrderAnalyticsService.toLong(orderAgg.get("dbCancelledOrders")));
+        out.put("dbRefunds", OrderAnalyticsService.toLong(dimAgg.get("dbRefunds")));
+        out.put("dbStoreNightCostRows", OrderAnalyticsService.toLong(dimAgg.get("dbStoreNightCostRows")));
+        out.put("dbZeroOrderStoreNights", OrderAnalyticsService.toLong(dimAgg.get("dbZeroOrderStoreNights")));
+        out.put("cityVariantBreakdown", cityFut.join());
+        out.put("sourceSystemBreakdown", srcFut.join());
+        out.put("storageDiagnostics", storageFut.join());
         return out;
     }
 
@@ -74,6 +108,13 @@ public class DataQualityService {
     }
 
     public List<Map<String, Object>> getCleaningLog() {
+        if (importService != null && importService.isRunning()) {
+            return queryCleaningLog();
+        }
+        return AnalyticsCacheService.cached(analyticsCache, "dq:cleaningLog", "latest", this::queryCleaningLog);
+    }
+
+    private List<Map<String, Object>> queryCleaningLog() {
         return jdbc.query("""
             SELECT d.id, d.import_run_id, d.stage, d.issue_type, d.description,
                    d.records_affected, d.sample_details, d.logged_at

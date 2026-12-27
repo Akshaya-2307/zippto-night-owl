@@ -6,7 +6,7 @@ import {
 import { Search, ChevronLeft, ChevronRight, Moon, Sun, TrendingUp, AlertTriangle } from 'lucide-react'
 import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
-import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
+import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader, SectionSkeleton } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
 import { DataTable } from '../components/DataTable'
 import { fmtNumber, fmtInr, fmtInrCompact, fmtPct } from '../utils/format'
@@ -14,35 +14,50 @@ import { fmtNumber, fmtInr, fmtInrCompact, fmtPct } from '../utils/format'
 export default function NightVsDayPage() {
   const { filters, resetFilters } = useFilters()
   const [nvd, setNvd] = useState(null)
-  const [hourly, setHourly] = useState([])
-  const [weekly, setWeekly] = useState([])
+  const [hourly, setHourly] = useState(null)
+  const [weekly, setWeekly] = useState(null)
   const [delivery, setDelivery] = useState(null)
   const [ordersPage, setOrdersPage] = useState({ content: [], page: 0, totalPages: 0, totalElements: 0 })
   const [ordersError, setOrdersError] = useState(null)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
   const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async (signal) => {
-    setLoading(true); setError(null)
-    try {
-      const [a, b, w, c] = await Promise.all([
-        zipptoApi.getNightVsDay(filters, signal),
-        zipptoApi.getHourlyPerformance(filters, signal),
-        zipptoApi.getWeeklyPerformance(filters, signal),
-        zipptoApi.getOnTimePerformance(filters, signal),
-      ])
-      if (signal?.aborted) return
-      setNvd(a); setHourly(b); setWeekly(w); setDelivery(c)
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    } catch (e) {
-      if (isAbortError(e)) return
-      setError(e?.response?.data?.message || e.message)
-    } finally {
-      if (!signal?.aborted) setLoading(false)
-    }
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 250)
+    return () => clearTimeout(t)
+  }, [search])
+
+  const load = (signal) => {
+    if (!nvd) setLoading(true)
+    setRefreshing(true)
+    setError(null)
+
+    const pNvd = zipptoApi.getNightVsDay(filters, signal)
+      .then(a => {
+        if (signal?.aborted) return
+        setNvd(a)
+        setLoading(false)
+        setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+      })
+      .catch(e => {
+        if (!isAbortError(e)) {
+          setError(e?.response?.data?.message || e.message)
+          setLoading(false)
+        }
+      })
+
+    const pHourly = zipptoApi.getHourlyPerformance(filters, signal).then(b => { if (!signal?.aborted) setHourly(b) }).catch(() => {})
+    const pWeekly = zipptoApi.getWeeklyPerformance(filters, signal).then(w => { if (!signal?.aborted) setWeekly(w) }).catch(() => {})
+    const pDel = zipptoApi.getOnTimePerformance(filters, signal).then(c => { if (!signal?.aborted) setDelivery(c) }).catch(() => {})
+
+    Promise.allSettled([pNvd, pHourly, pWeekly, pDel]).then(() => {
+      if (!signal?.aborted) setRefreshing(false)
+    })
   }
 
   useEffect(() => {
@@ -55,14 +70,14 @@ export default function NightVsDayPage() {
   useEffect(() => {
     const controller = new AbortController()
     setOrdersError(null)
-    zipptoApi.getOrders({ ...filters, page, size: 10, search }, controller.signal)
+    zipptoApi.getOrders({ ...filters, page, size: 10, search: debouncedSearch }, controller.signal)
       .then(data => { if (!controller.signal.aborted) setOrdersPage(data) })
       .catch(e => { if (!isAbortError(e)) setOrdersError(e?.response?.data?.message || e.message) })
     return () => controller.abort()
-  }, [JSON.stringify(filters), page, search])
+  }, [JSON.stringify(filters), page, debouncedSearch])
 
-  if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={() => load()} />
+  if (loading && !nvd) return <LoadingState label="Loading Night vs Day comparison..." />
+  if (error && !nvd) return <ErrorState message={error} onRetry={() => load()} />
   if (!nvd || nvd.totalOrders === 0) {
     return <EmptyState title="No orders match the current filters" onAction={resetFilters} />
   }
@@ -96,7 +111,7 @@ export default function NightVsDayPage() {
       <PageHeader
         title="Night vs Day Analytics"
         subtitle="Operational and revenue comparison between Night Owl (00:00–03:59 IST) and Daytime (04:00–23:59 IST) delivered orders"
-        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
+        badge={refreshing ? <span className="z-badge z-badge-info">Updating…</span> : (lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null)}
       />
 
       <StaggerGrid>
@@ -200,6 +215,9 @@ export default function NightVsDayPage() {
           <div className="z-col-6">
             <ChartCard title="Hourly Order Distribution & Rider Cost" subtitle="Night hours (00–03 IST) incur ₹58/order vs ₹42 (04–05, 22–23) & ₹34 (06–21) daytime">
               <div className="z-chart-box">
+                {hourly === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart data={hourly}>
                     <CartesianGrid strokeDasharray="3 3" />
@@ -214,6 +232,7 @@ export default function NightVsDayPage() {
                     <Line yAxisId="right" type="stepAfter" dataKey="riderCostPerOrder" name="Rider Cost (₹)" stroke="var(--chart-secondary)" strokeWidth={2} dot={false} />
                   </ComposedChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>

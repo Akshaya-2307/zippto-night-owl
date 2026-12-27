@@ -9,22 +9,27 @@ import { zipptoApi } from '../services/api'
 import { StaggerGrid, StaggerItem, RevealSection, EASE_ENTERPRISE } from '../components/MotionPrimitives'
 import { KpiCard } from '../components/UiPrimitives'
 import { fmtNumber, fmtInr, fmtInrCompact, fmtPct } from '../utils/format'
+import { prefetchRoute } from '../routes'
 
 export default function LandingPage() {
   const [overview, setOverview] = useState(null)
   const [exp, setExp] = useState(null)
-  const [dq, setDq] = useState(null)
+  const [health, setHealth] = useState(null)
 
   useEffect(() => {
+    const controller = new AbortController()
+    // Fire fast /api/health instead of heavy /api/data-quality/summary on initial landing load
     Promise.allSettled([
-      zipptoApi.getOverview({ period: 'POST_LAUNCH' }),
-      zipptoApi.getExperimentSummary(),
-      zipptoApi.getDataQualitySummary(),
-    ]).then(([ovRes, expRes, dqRes]) => {
+      zipptoApi.getOverview({ period: 'POST_LAUNCH' }, controller.signal),
+      zipptoApi.getExperimentSummary(null, controller.signal),
+      zipptoApi.getHealth(controller.signal),
+    ]).then(([ovRes, expRes, healthRes]) => {
+      if (controller.signal.aborted) return
       if (ovRes.status === 'fulfilled') setOverview(ovRes.value)
       if (expRes.status === 'fulfilled') setExp(expRes.value)
-      if (dqRes.status === 'fulfilled') setDq(dqRes.value)
+      if (healthRes.status === 'fulfilled') setHealth(healthRes.value)
     })
+    return () => controller.abort()
   }, [])
 
   const nightOrdersPerUser = exp?.nightOrdersPerUser
@@ -59,10 +64,10 @@ export default function LandingPage() {
             transition={{ duration: 0.35, delay: 0.1, ease: EASE_ENTERPRISE }}
             className="mt-6 flex flex-wrap items-center gap-3"
           >
-            <Link to="/dashboard" className="z-btn z-btn-primary" style={{ height: '40px', padding: '0 1.25rem', fontSize: '0.8125rem' }}>
+            <Link to="/dashboard" onMouseEnter={() => prefetchRoute('/dashboard')} onFocus={() => prefetchRoute('/dashboard')} className="z-btn z-btn-primary" style={{ height: '40px', padding: '0 1.25rem', fontSize: '0.8125rem' }}>
               Explore Analytics <ArrowRight className="h-4 w-4" />
             </Link>
-            <Link to="/experiment" className="z-btn z-btn-secondary" style={{ height: '40px', padding: '0 1.25rem', fontSize: '0.8125rem' }}>
+            <Link to="/experiment" onMouseEnter={() => prefetchRoute('/experiment')} onFocus={() => prefetchRoute('/experiment')} className="z-btn z-btn-secondary" style={{ height: '40px', padding: '0 1.25rem', fontSize: '0.8125rem' }}>
               <FlaskConical className="h-4 w-4" /> View Experiment Results
             </Link>
           </motion.div>
@@ -74,11 +79,11 @@ export default function LandingPage() {
         <StaggerItem>
           <KpiCard
             title="Cleaned Delivered Orders"
-            value={dq?.cleanedDeliveredCount ? fmtNumber(dq.cleanedDeliveredCount) : '—'}
-            rawValue={dq?.cleanedDeliveredCount}
+            value={health?.deliveredOrdersLoaded ? fmtNumber(health.deliveredOrdersLoaded) : '—'}
+            rawValue={health?.deliveredOrdersLoaded}
             formatter={v => fmtNumber(Math.round(v))}
-            badge={dq?.status === 'COMPLETED' ? 'MySQL 8 Live' : 'Pending'}
-            badgeTone={dq?.status === 'COMPLETED' ? 'positive' : 'warning'}
+            badge={health?.datasetReady ? 'MySQL 8 Live' : 'Pending'}
+            badgeTone={health?.datasetReady ? 'positive' : 'warning'}
             subtitle="16 weeks deduplicated & IST-normalized"
             tooltip="Total cleaned DELIVERED orders across all 16 weeks after removing duplicates and QA test rows."
             icon={BarChart3}

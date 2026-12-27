@@ -2,6 +2,7 @@ package com.zippto.analytics.service;
 
 import com.zippto.analytics.analytics.SqlFilterBuilder;
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -11,12 +12,23 @@ import java.util.*;
 public class DeliveryPerformanceService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public DeliveryPerformanceService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getOnTimePerformance(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "delivery:onTime", key, () -> computeOnTimePerformance(filter));
+    }
+
+    private Map<String, Object> computeOnTimePerformance(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);

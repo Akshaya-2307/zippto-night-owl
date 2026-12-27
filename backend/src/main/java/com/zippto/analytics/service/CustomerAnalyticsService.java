@@ -2,6 +2,7 @@ package com.zippto.analytics.service;
 
 import com.zippto.analytics.analytics.SqlFilterBuilder;
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -12,12 +13,23 @@ import java.util.concurrent.CompletableFuture;
 public class CustomerAnalyticsService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public CustomerAnalyticsService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getRepeatRate(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cust:repeat", key, () -> computeRepeatRate(filter));
+    }
+
+    private Map<String, Object> computeRepeatRate(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -25,7 +37,7 @@ public class CustomerAnalyticsService {
             ? " JOIN experiment_assignments ea ON ea.customer_id = o.customer_id "
             : "";
 
-        Map<String, Object> row = jdbc.queryForMap("""
+        CompletableFuture<Map<String, Object>> rowFut = CompletableFuture.supplyAsync(() -> jdbc.queryForMap("""
             SELECT
                 COUNT(*) AS activeCustomers,
                 COALESCE(SUM(CASE WHEN orderCnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatCustomers,
@@ -34,17 +46,25 @@ public class CustomerAnalyticsService {
             FROM (
                 SELECT o.customer_id, COUNT(*) AS orderCnt
                 FROM orders o
-        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray());
+        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray()));
 
         String custWhere = (filter != null && filter.hasCity()) ? " WHERE c.city = ? " : "";
         Object[] custParams = (filter != null && filter.hasCity()) ? new Object[]{filter.city()} : new Object[]{};
-        Long totalCusts = jdbc.queryForObject("SELECT COUNT(*) FROM customers c" + custWhere, Long.class, custParams);
-        Map<String, Object> out = new LinkedHashMap<>(row);
+        CompletableFuture<Long> totFut = CompletableFuture.supplyAsync(() ->
+            jdbc.queryForObject("SELECT COUNT(*) FROM customers c" + custWhere, Long.class, custParams));
+
+        Map<String, Object> out = new LinkedHashMap<>(rowFut.join());
+        Long totalCusts = totFut.join();
         out.put("totalCustomers", totalCusts == null ? 0L : totalCusts);
         return out;
     }
 
     public Map<String, Object> getNightRepeatRate(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cust:nightRepeat", key, () -> computeNightRepeatRate(filter));
+    }
+
+    private Map<String, Object> computeNightRepeatRate(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         AnalyticsFilter nf = filter == null
@@ -85,6 +105,11 @@ public class CustomerAnalyticsService {
     }
 
     public Map<String, Object> getCustomerBehavior(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "cust:behavior", key, () -> computeCustomerBehavior(filter));
+    }
+
+    private Map<String, Object> computeCustomerBehavior(AnalyticsFilter filter) {
         AnalyticsFilter baseFilter = filter == null
             ? AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH")
             : new AnalyticsFilter(filter.city(), filter.startDate(), filter.endDate(), filter.week(),

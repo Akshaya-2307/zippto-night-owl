@@ -1,6 +1,7 @@
 package com.zippto.analytics.service;
 
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -18,6 +19,7 @@ public class ReportExportService {
     private final ContributionMarginService marginService;
     private final ExperimentAnalysisService experimentService;
     private final DataQualityService dqService;
+    private AnalyticsCacheService analyticsCache;
 
     public ReportExportService(
         BusinessQuestionsService questionsService,
@@ -33,7 +35,16 @@ public class ReportExportService {
         this.dqService = dqService;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getUnifiedReportsBundle() {
+        return AnalyticsCacheService.cached(analyticsCache, "reports:bundle", "latest", this::computeUnifiedReportsBundle);
+    }
+
+    private Map<String, Object> computeUnifiedReportsBundle() {
         AnalyticsFilter postLaunch = AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH");
         // Run independent heavy aggregations concurrently and share results across sections & 12 questions
         CompletableFuture<Map<String, Object>> ueFut = CompletableFuture.supplyAsync(() -> marginService.getContributionMarginSummary(postLaunch));

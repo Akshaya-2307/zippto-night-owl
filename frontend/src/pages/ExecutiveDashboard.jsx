@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
-import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState } from '../components/UiPrimitives'
+import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, SectionSkeleton } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
 import { fmtNumber, fmtInr, fmtInrCompact, fmtPct, fmtSignedPct } from '../utils/format'
 
@@ -19,38 +19,53 @@ const CITY_COLORS = { Bengaluru: 'var(--chart-primary)', Mumbai: 'var(--chart-se
 export default function ExecutiveDashboard() {
   const { filters, resetFilters } = useFilters()
   const [overview, setOverview] = useState(null)
-  const [weekly, setWeekly] = useState([])
-  const [cities, setCities] = useState([])
-  const [hourly, setHourly] = useState([])
+  const [weekly, setWeekly] = useState(null)
+  const [cities, setCities] = useState(null)
+  const [hourly, setHourly] = useState(null)
   const [margin, setMargin] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [ovLoading, setOvLoading] = useState(true)
+  const [chartsLoading, setChartsLoading] = useState(true)
   const [error, setError] = useState(null)
   const [lastUpdated, setLastUpdated] = useState(null)
 
   const load = async (signal) => {
-    setLoading(true)
+    setOvLoading(true)
+    setChartsLoading(true)
     setError(null)
-    try {
-      const [ov, wk, ct, hr, cm] = await Promise.all([
-        zipptoApi.getOverview(filters, signal),
-        zipptoApi.getWeeklyPerformance({ ...filters, period: 'ALL', startDate: '', endDate: '', week: '' }, signal),
-        zipptoApi.getCityPerformance(filters, signal),
-        zipptoApi.getHourlyPerformance(filters, signal),
-        zipptoApi.getContributionMargin(filters, signal),
-      ])
-      if (signal?.aborted) return
-      setOverview(ov)
-      setWeekly(wk)
-      setCities(ct)
-      setHourly(hr)
-      setMargin(cm)
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    } catch (e) {
-      if (isAbortError(e)) return
-      setError(e?.response?.data?.message || e.message)
-    } finally {
-      if (!signal?.aborted) setLoading(false)
-    }
+
+    const weeklyFilter = { ...filters, period: 'ALL', startDate: '', endDate: '', week: '' }
+
+    // Priority 1: Executive KPIs render immediately without waiting for charts
+    const pOverview = zipptoApi.getOverview(filters, signal)
+      .then(ov => {
+        if (signal?.aborted) return
+        setOverview(ov)
+        setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+      })
+      .catch(e => {
+        if (!isAbortError(e)) setError(e?.response?.data?.message || e.message)
+      })
+      .finally(() => {
+        if (!signal?.aborted) setOvLoading(false)
+      })
+
+    // Priority 2 & 3: Main & secondary charts resolve independently in parallel
+    const pWeekly = zipptoApi.getWeeklyPerformance(weeklyFilter, signal)
+      .then(wk => { if (!signal?.aborted) setWeekly(wk) })
+      .catch(() => {})
+    const pCities = zipptoApi.getCityPerformance(filters, signal)
+      .then(ct => { if (!signal?.aborted) setCities(ct) })
+      .catch(() => {})
+    const pHourly = zipptoApi.getHourlyPerformance(filters, signal)
+      .then(hr => { if (!signal?.aborted) setHourly(hr) })
+      .catch(() => {})
+    const pMargin = zipptoApi.getContributionMargin(filters, signal)
+      .then(cm => { if (!signal?.aborted) setMargin(cm) })
+      .catch(() => {})
+
+    Promise.allSettled([pOverview, pWeekly, pCities, pHourly, pMargin]).then(() => {
+      if (!signal?.aborted) setChartsLoading(false)
+    })
   }
 
   useEffect(() => {
@@ -59,8 +74,9 @@ export default function ExecutiveDashboard() {
     return () => controller.abort()
   }, [JSON.stringify(filters)])
 
-  if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={() => load()} />
+  // Show full-page skeleton ONLY on cold initial load before any Priority 1 data arrives
+  if (ovLoading && !overview) return <LoadingState label="Loading priority KPIs..." />
+  if (error && !overview) return <ErrorState message={error} onRetry={() => load()} />
   if (!overview || overview.totalDeliveredOrders === 0) {
     return (
       <EmptyState
@@ -73,8 +89,11 @@ export default function ExecutiveDashboard() {
 
   const cmPerOrder = Number(overview.contributionMarginPerOrder)
   const nightCmPerOrder = Number(overview.nightMarginPerOrder)
-  const latestWeek = weekly[weekly.length - 1]
-  const worstCity = [...cities].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder))[0]
+  const weeklyRows = weekly || []
+  const cityRows = cities || []
+  const hourlyRows = hourly || []
+  const latestWeek = weeklyRows[weeklyRows.length - 1]
+  const worstCity = [...cityRows].sort((a, b) => Number(a.nightMarginPerOrder) - Number(b.nightMarginPerOrder))[0]
 
   const marginWaterfall = (margin?.segments || []).map(s => ({
     segment: s.segment === 'NIGHT' ? 'Night (00–04 IST)' : 'Day (All Other)',
@@ -100,7 +119,9 @@ export default function ExecutiveDashboard() {
             <span className="z-badge z-badge-info">{periodLabel}</span>
             {filters.city !== 'ALL' && <span className="z-badge z-badge-cyan">{filters.city}</span>}
             {filters.experimentGroup !== 'ALL' && <span className="z-badge z-badge-neutral">{filters.experimentGroup}</span>}
-            {lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>}
+            {(ovLoading || chartsLoading)
+              ? <span className="z-badge z-badge-info">Updating…</span>
+              : (lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>)}
           </div>
           <p className="z-page-subtitle">
             Unit economics, delivery SLA, and experiment telemetry across IST-normalized MySQL 8 data.
@@ -226,8 +247,11 @@ export default function ExecutiveDashboard() {
               subtitle="Weekly Net GMV vs Zippto Net Revenue across pre-launch and post-launch periods"
             >
               <div className="z-chart-box">
+                {weekly === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={weekly} margin={{ top: 18, right: 12, left: 4, bottom: 4 }}>
+                  <AreaChart data={weeklyRows} margin={{ top: 18, right: 12, left: 4, bottom: 4 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="weekNumber" tickFormatter={w => `W${w}`} />
                     <YAxis tickFormatter={v => fmtInrCompact(v).replace('₹', '')} />
@@ -238,6 +262,7 @@ export default function ExecutiveDashboard() {
                     <Area type="monotone" dataKey="netRevenue" name="Net Revenue" stroke="var(--chart-secondary)" fill="var(--chart-secondary)" fillOpacity={0.14} strokeWidth={2} animationDuration={750} />
                   </AreaChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -248,8 +273,11 @@ export default function ExecutiveDashboard() {
               subtitle="Stacked order volume with Week-over-Week total order growth %"
             >
               <div className="z-chart-box">
+                {weekly === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <ComposedChart data={weekly} margin={{ top: 14, right: 8, left: 4, bottom: 4 }}>
+                  <ComposedChart data={weeklyRows} margin={{ top: 14, right: 8, left: 4, bottom: 4 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="weekNumber" tickFormatter={w => `W${w}`} />
                     <YAxis yAxisId="left" />
@@ -265,6 +293,7 @@ export default function ExecutiveDashboard() {
                     <Line yAxisId="right" type="monotone" dataKey="ordersWowPct" name="Order Growth WoW %" stroke="var(--chart-secondary)" strokeWidth={2} dot={{ r: 2.5 }} connectNulls animationDuration={700} />
                   </ComposedChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -276,19 +305,23 @@ export default function ExecutiveDashboard() {
           <div className="z-col-4">
             <ChartCard title="City-Wise Net GMV" subtitle="Ranked by Net GMV (GMV − parent-linked refunds)">
               <div className="z-chart-box-sm">
+                {cities === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={cities} margin={{ top: 10, right: 10, left: 2, bottom: 4 }}>
+                  <BarChart data={cityRows} margin={{ top: 10, right: 10, left: 2, bottom: 4 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="city" />
                     <YAxis tickFormatter={v => fmtInrCompact(v).replace('₹', '')} />
                     <Tooltip formatter={v => fmtInr(v, 0)} />
                     <Bar dataKey="netGmv" name="Net GMV" radius={[4, 4, 0, 0]} animationDuration={600}>
-                      {cities.map(c => (
+                      {cityRows.map(c => (
                         <Cell key={c.city} fill={CITY_COLORS[c.city] || 'var(--chart-primary)'} />
                       ))}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -296,6 +329,9 @@ export default function ExecutiveDashboard() {
           <div className="z-col-4">
             <ChartCard title="Contribution Margin Analysis" subtitle="Net Revenue vs Costs (incl. ₹2,300/store-night)">
               <div className="z-chart-box-sm">
+                {margin === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={marginWaterfall} margin={{ top: 10, right: 10, left: 2, bottom: 4 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
@@ -309,6 +345,7 @@ export default function ExecutiveDashboard() {
                     <Bar dataKey="contributionMargin" name="Contribution Margin" fill="var(--chart-primary)" radius={[3, 3, 0, 0]} animationDuration={650} />
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -316,19 +353,23 @@ export default function ExecutiveDashboard() {
           <div className="z-col-4">
             <ChartCard title="Hourly Demand Distribution (IST)" subtitle="Highlighted = Night Owl (00:00–03:59 IST)">
               <div className="z-chart-box-sm">
+                {hourly === null ? (
+                  <SectionSkeleton height="100%" />
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={hourly} margin={{ top: 10, right: 10, left: 0, bottom: 4 }}>
+                  <BarChart data={hourlyRows} margin={{ top: 10, right: 10, left: 0, bottom: 4 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
                     <XAxis dataKey="hour" tickFormatter={h => `${String(h).padStart(2, '0')}`} />
                     <YAxis />
                     <Tooltip formatter={v => fmtNumber(v)} labelFormatter={h => `${String(h).padStart(2, '0')}:00 IST`} />
                     <Bar dataKey="orders" name="Delivered Orders" radius={[2, 2, 0, 0]} animationDuration={600}>
-                      {hourly.map(h => (
+                      {hourlyRows.map(h => (
                         <Cell key={h.hour} fill={Number(h.isNight) === 1 ? 'var(--chart-primary)' : 'var(--chart-muted-light)'} />
                       ))}
                     </Bar>
                   </BarChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </ChartCard>
           </div>
@@ -371,8 +412,8 @@ export default function ExecutiveDashboard() {
                       <strong style={{ color: 'var(--text-primary)' }}>Geographic Concentration:</strong>{' '}
                       <strong style={{ color: 'var(--text-primary)' }}>{worstCity.city}</strong> has the weakest night margin at{' '}
                       <strong style={{ color: 'var(--color-danger)' }}>{fmtInr(worstCity.nightMarginPerOrder, 2)}/night order</strong>, while{' '}
-                      <strong style={{ color: 'var(--text-primary)' }}>{cities[0]?.city}</strong> leads Net GMV at{' '}
-                      <strong style={{ color: 'var(--text-primary)' }}>{fmtInrCompact(cities[0]?.netGmv)}</strong>.
+                      <strong style={{ color: 'var(--text-primary)' }}>{cityRows[0]?.city}</strong> leads Net GMV at{' '}
+                      <strong style={{ color: 'var(--text-primary)' }}>{fmtInrCompact(cityRows[0]?.netGmv)}</strong>.
                     </span>
                   </li>
                 )}

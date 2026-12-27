@@ -17,6 +17,7 @@ import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -71,6 +72,7 @@ public class DatasetImportService {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger progressPct = new AtomicInteger(0);
     private final AtomicReference<String> currentStage = new AtomicReference<>("IDLE");
+    private AnalyticsCacheService analyticsCache;
 
     @Value("${zippto.dataset.dir:../../data/extracted}")
     private String datasetDir;
@@ -86,6 +88,11 @@ public class DatasetImportService {
         this.persistenceService = persistenceService;
         this.importRunRepo = importRunRepo;
         this.objectMapper = objectMapper;
+    }
+
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
     }
 
     public boolean isRunning() {
@@ -204,7 +211,9 @@ public class DatasetImportService {
             throw new IllegalStateException("An import or storage maintenance job is already running.");
         }
         try {
-            return persistenceService.convertPopulatedTablesToKeyBlockSize4(mysqlVolumeLimitMb, backupConfirmed);
+            CompressionMigrationReport rep = persistenceService.convertPopulatedTablesToKeyBlockSize4(mysqlVolumeLimitMb, backupConfirmed);
+            if (analyticsCache != null) analyticsCache.invalidateAll();
+            return rep;
         } finally {
             running.set(false);
         }
@@ -372,6 +381,9 @@ public class DatasetImportService {
                 summary.refundRowsLoaded, summary.cancelledOrdersCount, storeNightRows.size()
             ));
             importRunRepo.save(run);
+            if (analyticsCache != null) {
+                analyticsCache.invalidateAll();
+            }
 
             Runtime rt = Runtime.getRuntime();
             long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
@@ -423,6 +435,9 @@ public class DatasetImportService {
         run.setMessage(message);
         try {
             importRunRepo.save(run);
+            if (analyticsCache != null) {
+                analyticsCache.invalidateAll();
+            }
         } catch (Exception saveEx) {
             log.warn("Could not persist FAILED import run status to MySQL (storage may be full): {}", saveEx.getMessage());
         }

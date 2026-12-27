@@ -1,6 +1,7 @@
 package com.zippto.analytics.service;
 
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -19,6 +20,7 @@ public class BusinessQuestionsService {
     private final ContributionMarginService marginService;
     private final ExperimentAnalysisService experimentService;
     private final DatasetImportService importService;
+    private AnalyticsCacheService analyticsCache;
 
     public BusinessQuestionsService(
         JdbcTemplate jdbc,
@@ -32,8 +34,14 @@ public class BusinessQuestionsService {
         this.importService = importService;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public List<Map<String, Object>> getAll12Answers() {
-        return getAll12Answers(null, null, null);
+        return AnalyticsCacheService.cached(analyticsCache, "questions:all12", "latest",
+            () -> getAll12Answers(null, null, null));
     }
 
     public List<Map<String, Object>> getAll12Answers(

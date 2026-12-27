@@ -71,6 +71,20 @@ public record AnalyticsFilter(
         return new AnalyticsFilter(null, null, null, null, null, null, null, null, null);
     }
 
+    public String cacheKey() {
+        return String.join("|",
+            city == null ? "*" : city,
+            startDate == null ? "*" : startDate.toString(),
+            endDate == null ? "*" : endDate.toString(),
+            week == null ? "*" : week.toString(),
+            hourBand == null ? "*" : hourBand,
+            nightDay == null ? "*" : nightDay,
+            experimentGroup == null ? "*" : experimentGroup,
+            storeId == null ? "*" : storeId,
+            period == null ? "DEFAULT" : period
+        );
+    }
+
     public boolean hasCity() { return city != null && !"ALL".equalsIgnoreCase(city); }
     public boolean hasStore() { return storeId != null && !"ALL".equalsIgnoreCase(storeId); }
     public boolean hasExperimentGroup() { return experimentGroup != null && !"ALL".equalsIgnoreCase(experimentGroup); }

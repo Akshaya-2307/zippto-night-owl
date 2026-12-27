@@ -2,33 +2,51 @@ package com.zippto.analytics.service;
 
 import com.zippto.analytics.analytics.SqlFilterBuilder;
 import com.zippto.analytics.dto.AnalyticsFilter;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 public class OrderAnalyticsService {
 
     private final JdbcTemplate jdbc;
+    private AnalyticsCacheService analyticsCache;
 
     public OrderAnalyticsService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getFilterOptions() {
+        return AnalyticsCacheService.cached(analyticsCache, "orders:filters", "all", this::computeFilterOptions);
+    }
+
+    private Map<String, Object> computeFilterOptions() {
+        CompletableFuture<List<String>> citiesFut = CompletableFuture.supplyAsync(() ->
+            jdbc.queryForList("SELECT DISTINCT city FROM stores ORDER BY city", String.class));
+        CompletableFuture<List<Map<String, Object>>> storesFut = CompletableFuture.supplyAsync(() ->
+            jdbc.queryForList("SELECT store_id AS storeId, city, night_enabled AS nightEnabled FROM stores ORDER BY city, store_id"));
+        CompletableFuture<List<Map<String, Object>>> weeksFut = CompletableFuture.supplyAsync(() ->
+            jdbc.queryForList("SELECT DISTINCT week_number AS week, MIN(operating_date) AS startDate, MAX(operating_date) AS endDate, MAX(is_post_launch) AS isPostLaunch FROM orders WHERE status = 'DELIVERED' GROUP BY week_number ORDER BY week_number"));
+
+        List<Map<String, Object>> weeks = weeksFut.join();
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("cities", jdbc.queryForList("SELECT DISTINCT city FROM stores ORDER BY city", String.class));
-        out.put("stores", jdbc.queryForList("SELECT store_id AS storeId, city, night_enabled AS nightEnabled FROM stores ORDER BY city, store_id"));
-        out.put("weeks", jdbc.queryForList("SELECT DISTINCT week_number AS week, MIN(operating_date) AS startDate, MAX(operating_date) AS endDate, MAX(is_post_launch) AS isPostLaunch FROM orders WHERE status = 'DELIVERED' GROUP BY week_number ORDER BY week_number"));
+        out.put("cities", citiesFut.join());
+        out.put("stores", storesFut.join());
+        out.put("weeks", weeks);
         out.put("hourBands", List.of("00:00-01:00", "01:00-02:00", "02:00-03:00", "03:00-04:00", "DAY"));
         out.put("experimentGroups", List.of("free_delivery", "control"));
-        Map<String, Object> bounds = jdbc.queryForMap(
-            "SELECT MIN(operating_date) AS minDate, MAX(operating_date) AS maxDate FROM orders WHERE status = 'DELIVERED'");
-        out.put("minDate", bounds.get("minDate"));
-        out.put("maxDate", bounds.get("maxDate"));
+        out.put("minDate", weeks.isEmpty() ? null : weeks.get(0).get("startDate"));
+        out.put("maxDate", weeks.isEmpty() ? null : weeks.get(weeks.size() - 1).get("endDate"));
         return out;
     }
 
@@ -41,6 +59,20 @@ public class OrderAnalyticsService {
         ContributionMarginService marginService,
         Map<String, Object> precomputedMarginSummary
     ) {
+        if (precomputedMarginSummary != null) {
+            return computeOverview(filter, marginService, precomputedMarginSummary);
+        }
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "orders:overview", key,
+            () -> computeOverview(filter, marginService, null));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> computeOverview(
+        AnalyticsFilter filter,
+        ContributionMarginService marginService,
+        Map<String, Object> precomputedMarginSummary
+    ) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -49,34 +81,15 @@ public class OrderAnalyticsService {
             ? " JOIN experiment_assignments ea ON ea.customer_id = o.customer_id "
             : "";
 
-        Map<String, Object> row = jdbc.queryForMap("""
-            SELECT
-                COUNT(*) AS totalOrders,
-                COALESCE(SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END), 0) AS nightOrders,
-                COALESCE(SUM(CASE WHEN o.is_night = 0 THEN 1 ELSE 0 END), 0) AS dayOrders,
-                COALESCE(SUM(o.gmv), 0) AS grossGmv,
-                COALESCE(SUM(r.refund_amount), 0) AS refunds,
-                COALESCE(SUM(o.discount), 0) AS discounts,
-                COALESCE(SUM(o.delivery_fee), 0) AS deliveryFees,
-                COALESCE(AVG(o.gmv), 0) AS aov,
-                COALESCE(SUM(CASE WHEN o.is_on_time = 1 THEN 1 ELSE 0 END), 0) AS onTimeOrders,
-                COUNT(DISTINCT o.customer_id) AS uniqueCustomers
-            FROM orders o
-            LEFT JOIN refunds r ON r.order_id = o.order_id
-        """ + expJoin + where, params.toArray());
+        // Reuses ContributionMarginService segment aggregation (eliminates duplicate 2.8s orders scan)
+        // while fetching customer repeat + unique customer counts concurrently.
+        CompletableFuture<Map<String, Object>> marginFut = precomputedMarginSummary != null
+            ? CompletableFuture.completedFuture(precomputedMarginSummary)
+            : CompletableFuture.supplyAsync(() -> marginService.getContributionMarginSummary(filter));
 
-        long totalOrders = toLong(row.get("totalOrders"));
-        long nightOrders = toLong(row.get("nightOrders"));
-        long dayOrders = toLong(row.get("dayOrders"));
-        long onTimeOrders = toLong(row.get("onTimeOrders"));
-        long uniqueCustomers = toLong(row.get("uniqueCustomers"));
-        BigDecimal grossGmv = toBd(row.get("grossGmv"));
-        BigDecimal refunds = toBd(row.get("refunds"));
-        BigDecimal netGmv = grossGmv.subtract(refunds);
-
-        // Combined overall & night repeat customer counts in a single customer-grouped scan
-        Map<String, Object> repeatRow = jdbc.queryForMap("""
+        CompletableFuture<Map<String, Object>> repeatFut = CompletableFuture.supplyAsync(() -> jdbc.queryForMap("""
             SELECT
+                COUNT(*) AS uniqueCustomers,
                 COALESCE(SUM(CASE WHEN totCnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatCustomers,
                 COALESCE(SUM(CASE WHEN nightCnt >= 1 THEN 1 ELSE 0 END), 0) AS nightCustomers,
                 COALESCE(SUM(CASE WHEN nightCnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatNightCustomers
@@ -85,15 +98,30 @@ public class OrderAnalyticsService {
                        COUNT(*) AS totCnt,
                        SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS nightCnt
                 FROM orders o
-        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray());
+        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray()));
+
+        Map<String, Object> marginSummary = marginFut.join();
+        Map<String, Object> repeatRow = repeatFut.join();
+
+        List<Map<String, Object>> segs = (List<Map<String, Object>>) marginSummary.getOrDefault("segments", List.of());
+        long nightOrders = 0L, dayOrders = 0L;
+        for (Map<String, Object> s : segs) {
+            if ("NIGHT".equals(s.get("segment"))) nightOrders = toLong(s.get("orders"));
+            else if ("DAY".equals(s.get("segment"))) dayOrders = toLong(s.get("orders"));
+        }
+
+        long totalOrders = toLong(marginSummary.get("totalOrders"));
+        long onTimeOrders = toLong(marginSummary.get("totalOnTimeOrders"));
+        long uniqueCustomers = toLong(repeatRow.get("uniqueCustomers"));
         long repeatCount = toLong(repeatRow.get("repeatCustomers"));
         long nightCustomers = toLong(repeatRow.get("nightCustomers"));
         long repeatNightCustomers = toLong(repeatRow.get("repeatNightCustomers"));
-
-        // Contribution margin (reuse precomputed summary if already computed by caller)
-        Map<String, Object> marginSummary = precomputedMarginSummary != null
-            ? precomputedMarginSummary
-            : marginService.getContributionMarginSummary(filter);
+        BigDecimal grossGmv = toBd(marginSummary.get("totalGmv"));
+        BigDecimal refunds = toBd(marginSummary.get("totalRefunds"));
+        BigDecimal netGmv = grossGmv.subtract(refunds);
+        BigDecimal aov = totalOrders > 0
+            ? grossGmv.divide(BigDecimal.valueOf(totalOrders), 2, RoundingMode.HALF_UP)
+            : BigDecimal.ZERO;
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalDeliveredOrders", totalOrders);
@@ -104,9 +132,9 @@ public class OrderAnalyticsService {
         out.put("refunds", round2(refunds));
         out.put("netGmv", round2(netGmv));
         out.put("netRevenue", marginSummary.get("totalNetRevenue"));
-        out.put("discounts", round2(toBd(row.get("discounts"))));
-        out.put("deliveryFees", round2(toBd(row.get("deliveryFees"))));
-        out.put("aov", round2(toBd(row.get("aov"))));
+        out.put("discounts", round2(toBd(marginSummary.get("totalDiscounts"))));
+        out.put("deliveryFees", round2(toBd(marginSummary.get("totalDeliveryFees"))));
+        out.put("aov", aov);
         out.put("onTimePct", pct(onTimeOrders, totalOrders));
         out.put("refundRatePct", bdPct(refunds, grossGmv));
         out.put("uniqueCustomers", uniqueCustomers);
@@ -126,6 +154,11 @@ public class OrderAnalyticsService {
     }
 
     public List<Map<String, Object>> getWeeklyPerformance(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "orders:weekly", key, () -> computeWeeklyPerformance(filter));
+    }
+
+    private List<Map<String, Object>> computeWeeklyPerformance(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, false, true, where, params);
@@ -176,6 +209,11 @@ public class OrderAnalyticsService {
     }
 
     public List<Map<String, Object>> getHourlyPerformance(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "orders:hourly", key, () -> computeHourlyPerformance(filter));
+    }
+
+    private List<Map<String, Object>> computeHourlyPerformance(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -207,6 +245,11 @@ public class OrderAnalyticsService {
     }
 
     public Map<String, Object> getNightVsDay(AnalyticsFilter filter) {
+        String key = filter == null ? "DEFAULT" : filter.cacheKey();
+        return AnalyticsCacheService.cached(analyticsCache, "orders:nightVsDay", key, () -> computeNightVsDay(filter));
+    }
+
+    private Map<String, Object> computeNightVsDay(AnalyticsFilter filter) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -274,6 +317,10 @@ public class OrderAnalyticsService {
     }
 
     public Map<String, Object> getOrdersSummary() {
+        return AnalyticsCacheService.cached(analyticsCache, "orders:summary", "all", this::computeOrdersSummary);
+    }
+
+    private Map<String, Object> computeOrdersSummary() {
         return jdbc.queryForMap("""
             SELECT
                 COUNT(*) AS totalCleanedOrders,
@@ -290,6 +337,11 @@ public class OrderAnalyticsService {
     }
 
     public Map<String, Object> getOrdersPage(AnalyticsFilter filter, int page, int size, String search) {
+        String key = (filter == null ? "DEFAULT" : filter.cacheKey()) + "|p=" + page + "|s=" + size + "|q=" + (search == null ? "" : search.trim());
+        return AnalyticsCacheService.cached(analyticsCache, "orders:page", key, () -> computeOrdersPage(filter, page, size, search));
+    }
+
+    private Map<String, Object> computeOrdersPage(AnalyticsFilter filter, int page, int size, String search) {
         int safePage = Math.max(0, page);
         int safeSize = Math.min(100, Math.max(1, size));
         int offset = safePage * safeSize;

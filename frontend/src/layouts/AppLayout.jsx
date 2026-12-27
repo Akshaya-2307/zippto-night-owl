@@ -11,6 +11,7 @@ import { useFilters } from '../context/FilterContext'
 import { useTheme } from '../context/ThemeContext'
 import { BrandLogo } from '../components/BrandLogo'
 import ErrorBoundary from '../components/ErrorBoundary'
+import { prefetchRoute } from '../routes'
 import { PageTransition, EASE_ENTERPRISE } from '../components/MotionPrimitives'
 import { fmtNumber } from '../utils/format'
 
@@ -144,6 +145,8 @@ export default function AppLayout() {
                 <NavLink
                   key={to}
                   to={to}
+                  onMouseEnter={() => prefetchRoute(to)}
+                  onFocus={() => prefetchRoute(to)}
                   className={`z-nav-link ${active ? 'active' : ''}`}
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -198,6 +201,8 @@ export default function AppLayout() {
                         <NavLink
                           key={to}
                           to={to}
+                          onMouseEnter={() => prefetchRoute(to)}
+                          onFocus={() => prefetchRoute(to)}
                           onClick={() => setMoreOpen(false)}
                           className={`z-nav-dropdown-item ${active ? 'active' : ''}`}
                           role="menuitem"

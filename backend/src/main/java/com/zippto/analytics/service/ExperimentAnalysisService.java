@@ -3,12 +3,14 @@ package com.zippto.analytics.service;
 import org.apache.commons.math3.distribution.ChiSquaredDistribution;
 import org.apache.commons.math3.distribution.NormalDistribution;
 import org.apache.commons.math3.distribution.TDistribution;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Intention-to-Treat (ITT) randomized experiment evaluation engine.
@@ -24,12 +26,23 @@ public class ExperimentAnalysisService {
 
     private final JdbcTemplate jdbc;
     private static final NormalDistribution STANDARD_NORMAL = new NormalDistribution();
+    private AnalyticsCacheService analyticsCache;
 
     public ExperimentAnalysisService(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
+    @Autowired(required = false)
+    void setAnalyticsCache(AnalyticsCacheService analyticsCache) {
+        this.analyticsCache = analyticsCache;
+    }
+
     public Map<String, Object> getSummary(String city) {
+        String key = hasCity(city) ? city.trim() : "ALL";
+        return AnalyticsCacheService.cached(analyticsCache, "exp:summary", key, () -> computeSummary(city));
+    }
+
+    private Map<String, Object> computeSummary(String city) {
         String citySql = hasCity(city) ? " WHERE c.city = ? " : "";
         String orderCityJoin = hasCity(city) ? " AND o.city = ? " : "";
         Object[] params = hasCity(city) ? new Object[]{city} : new Object[]{};
@@ -214,6 +227,10 @@ public class ExperimentAnalysisService {
     }
 
     public List<Map<String, Object>> getCityLevelEffects() {
+        return AnalyticsCacheService.cached(analyticsCache, "exp:byCity", "ALL", this::computeCityLevelEffects);
+    }
+
+    private List<Map<String, Object>> computeCityLevelEffects() {
         // Single-pass city + arm aggregation avoids 4 sequential scans across orders
         List<Map<String, Object>> rows = jdbc.queryForList("""
             SELECT
@@ -300,6 +317,10 @@ public class ExperimentAnalysisService {
     }
 
     public Map<String, Object> getRandomizationCheck() {
+        return AnalyticsCacheService.cached(analyticsCache, "exp:randCheck", "ALL", this::computeRandomizationCheck);
+    }
+
+    private Map<String, Object> computeRandomizationCheck() {
         List<Map<String, Object>> counts = jdbc.queryForList("""
             SELECT experiment_group AS grp, COUNT(*) AS n
             FROM experiment_assignments
@@ -409,6 +430,11 @@ public class ExperimentAnalysisService {
     }
 
     public List<Map<String, Object>> getWeeklyEffect(String city) {
+        String key = hasCity(city) ? city.trim() : "ALL";
+        return AnalyticsCacheService.cached(analyticsCache, "exp:weekly", key, () -> computeWeeklyEffect(city));
+    }
+
+    private List<Map<String, Object>> computeWeeklyEffect(String city) {
         String citySql = hasCity(city) ? " AND o.city = ? " : "";
         String custCitySql = hasCity(city) ? " WHERE c.city = ? " : "";
         Object[] custParam = hasCity(city) ? new Object[]{city} : new Object[]{};

@@ -167,6 +167,14 @@ export function ErrorState({ message, onRetry }) {
   )
 }
 
+export function SectionSkeleton({ height = '240px', label = 'Loading chart...' }) {
+  return (
+    <div className="flex flex-col justify-center gap-2" style={{ height }} aria-busy="true" aria-label={label}>
+      <div className="z-skeleton h-full w-full rounded" />
+    </div>
+  )
+}
+
 export function PageHeader({ title, subtitle, badge, action }) {
   return (
     <div className="z-page-header">

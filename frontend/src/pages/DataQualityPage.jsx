@@ -56,7 +56,8 @@ export default function DataQualityPage() {
   const fileInputRef = useRef(null)
 
   const load = async () => {
-    setLoading(true); setError(null)
+    if (!summary) setLoading(true)
+    setError(null)
     try {
       const [s, l, h, authRes] = await Promise.all([
         zipptoApi.getDataQualitySummary(),
@@ -71,7 +72,7 @@ export default function DataQualityPage() {
         progressPct: s.progressPct ?? 100,
         currentStage: s.currentStage || s.status,
       })
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
+    } catch (e) { if (!summary) setError(e?.response?.data?.message || e.message) }
     finally { setLoading(false) }
   }
 
