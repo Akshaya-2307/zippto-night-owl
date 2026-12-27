@@ -3,7 +3,7 @@ import {
   ResponsiveContainer, BarChart, Bar, ComposedChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell
 } from 'recharts'
 import { Users, Repeat, Moon, ShoppingBag } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
@@ -17,24 +17,35 @@ export default function CustomerAnalyticsPage() {
   const [behavior, setBehavior] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [r, nr, b] = await Promise.all([
-        zipptoApi.getRepeatRate(filters),
-        zipptoApi.getNightRepeatRate(filters),
-        zipptoApi.getCustomerBehavior(filters),
+        zipptoApi.getRepeatRate(filters, signal),
+        zipptoApi.getNightRepeatRate(filters, signal),
+        zipptoApi.getCustomerBehavior(filters, signal),
       ])
+      if (signal?.aborted) return
       setRepeat(r); setNightRep(nr); setBehavior(b)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [JSON.stringify(filters)])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [JSON.stringify(filters)])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!repeat || Number(repeat.activeCustomers) === 0) {
     return <EmptyState title="No customer records match the selected filters" onAction={resetFilters} />
   }
@@ -48,6 +59,7 @@ export default function CustomerAnalyticsPage() {
       <PageHeader
         title="Customer Analytics & Retention Cohorts"
         subtitle="Customer base coverage, repeat purchase behavior, night-day cross-shopping, frequency, and city-level customer performance"
+        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
       />
 
       <StaggerGrid>
@@ -173,10 +185,11 @@ export default function CustomerAnalyticsPage() {
                 columns={[
                   { key: 'customerSegment', label: 'Segment', cellClass: 'font-semibold' },
                   { key: 'customers', label: 'Customers', align: 'right', render: s => fmtNumber(s.customers) },
-                  { key: 'avgPreLaunchOrders', label: 'Pre-Launch Ord', align: 'right' },
-                  { key: 'avgPostLaunchDayOrders', label: 'Post Day Ord', align: 'right' },
-                  { key: 'avgPostLaunchNightOrders', label: 'Post Night Ord', align: 'right' },
-                  { key: 'avgPostLaunchGmv', label: 'Avg Post GMV', align: 'right', cellClass: 'font-semibold', render: s => fmtInr(s.avgPostLaunchGmv, 2) },
+                  { key: 'avgPreLaunchOrders', label: 'Pre Ord', align: 'right' },
+                  { key: 'avgPostLaunchDayOrders', label: 'Post Day', align: 'right' },
+                  { key: 'avgPostLaunchNightOrders', label: 'Post Night', align: 'right' },
+                  { key: 'varMarginPerUser', label: 'Var CM / User', align: 'right', cellClass: 'font-semibold', render: s => fmtInr(s.varMarginPerUser, 2) },
+                  { key: 'totalVarMargin', label: 'Total Var CM', align: 'right', cellClass: 'font-semibold', render: s => fmtInr(s.totalVarMargin) },
                 ]}
               />
             </ChartCard>

@@ -2,8 +2,12 @@ import axios from 'axios'
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
-  timeout: 120000,
+  timeout: 25000,
 })
+
+export function isAbortError(err) {
+  return axios.isCancel(err) || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED'
+}
 
 function cleanParams(params = {}) {
   const out = {}
@@ -21,38 +25,38 @@ export const zipptoApi = {
   getFilters: () => api.get('/dashboard/filters').then(r => r.data),
 
   // Dashboard Overview
-  getOverview: (f) => api.get('/dashboard/overview', { params: cleanParams(f) }).then(r => r.data),
-  getCityPerformance: (f) => api.get('/dashboard/city-performance', { params: cleanParams(f) }).then(r => r.data),
-  getHourlyPerformance: (f) => api.get('/dashboard/hourly-performance', { params: cleanParams(f) }).then(r => r.data),
-  getWeeklyPerformance: (f) => api.get('/dashboard/weekly-performance', { params: cleanParams(f) }).then(r => r.data),
-  getBusinessQuestions: () => api.get('/dashboard/business-questions').then(r => r.data),
+  getOverview: (f, signal) => api.get('/dashboard/overview', { params: cleanParams(f), signal }).then(r => r.data),
+  getCityPerformance: (f, signal) => api.get('/dashboard/city-performance', { params: cleanParams(f), signal }).then(r => r.data),
+  getHourlyPerformance: (f, signal) => api.get('/dashboard/hourly-performance', { params: cleanParams(f), signal }).then(r => r.data),
+  getWeeklyPerformance: (f, signal) => api.get('/dashboard/weekly-performance', { params: cleanParams(f), signal }).then(r => r.data),
+  getBusinessQuestions: (signal) => api.get('/dashboard/business-questions', { signal }).then(r => r.data),
 
   // Orders & Night vs Day
-  getOrders: (f) => api.get('/orders', { params: cleanParams(f) }).then(r => r.data),
-  getOrdersSummary: () => api.get('/orders/summary').then(r => r.data),
-  getNightVsDay: (f) => api.get('/orders/night-vs-day', { params: cleanParams(f) }).then(r => r.data),
+  getOrders: (f, signal) => api.get('/orders', { params: cleanParams(f), signal }).then(r => r.data),
+  getOrdersSummary: (signal) => api.get('/orders/summary', { signal }).then(r => r.data),
+  getNightVsDay: (f, signal) => api.get('/orders/night-vs-day', { params: cleanParams(f), signal }).then(r => r.data),
 
   // Revenue & Unit Economics
-  getGmv: (f) => api.get('/analytics/gmv', { params: cleanParams(f) }).then(r => r.data),
-  getAov: (f) => api.get('/analytics/aov', { params: cleanParams(f) }).then(r => r.data),
-  getRefunds: (f) => api.get('/analytics/refunds', { params: cleanParams(f) }).then(r => r.data),
-  getContributionMargin: (f) => api.get('/analytics/contribution-margin', { params: cleanParams(f) }).then(r => r.data),
-  getMarginByCity: (f) => api.get('/analytics/margin-by-city', { params: cleanParams(f) }).then(r => r.data),
-  getMarginByHour: (f) => api.get('/analytics/margin-by-hour', { params: cleanParams(f) }).then(r => r.data),
-  getMarginByStore: (f) => api.get('/analytics/margin-by-store', { params: cleanParams(f) }).then(r => r.data),
-  runWhatIf: (payload) => api.post('/analytics/what-if', payload).then(r => r.data),
+  getGmv: (f, signal) => api.get('/analytics/gmv', { params: cleanParams(f), signal }).then(r => r.data),
+  getAov: (f, signal) => api.get('/analytics/aov', { params: cleanParams(f), signal }).then(r => r.data),
+  getRefunds: (f, signal) => api.get('/analytics/refunds', { params: cleanParams(f), signal }).then(r => r.data),
+  getContributionMargin: (f, signal) => api.get('/analytics/contribution-margin', { params: cleanParams(f), signal }).then(r => r.data),
+  getMarginByCity: (f, signal) => api.get('/analytics/margin-by-city', { params: cleanParams(f), signal }).then(r => r.data),
+  getMarginByHour: (f, signal) => api.get('/analytics/margin-by-hour', { params: cleanParams(f), signal }).then(r => r.data),
+  getMarginByStore: (f, signal) => api.get('/analytics/margin-by-store', { params: cleanParams(f), signal }).then(r => r.data),
+  runWhatIf: (payload, signal) => api.post('/analytics/what-if', payload, { signal }).then(r => r.data),
 
   // Customers & Delivery
-  getRepeatRate: (f) => api.get('/customers/repeat-rate', { params: cleanParams(f) }).then(r => r.data),
-  getNightRepeatRate: (f) => api.get('/customers/night-repeat-rate', { params: cleanParams(f) }).then(r => r.data),
-  getCustomerBehavior: (f) => api.get('/customers/behavior', { params: cleanParams(f) }).then(r => r.data),
-  getOnTimePerformance: (f) => api.get('/delivery/on-time-performance', { params: cleanParams(f) }).then(r => r.data),
+  getRepeatRate: (f, signal) => api.get('/customers/repeat-rate', { params: cleanParams(f), signal }).then(r => r.data),
+  getNightRepeatRate: (f, signal) => api.get('/customers/night-repeat-rate', { params: cleanParams(f), signal }).then(r => r.data),
+  getCustomerBehavior: (f, signal) => api.get('/customers/behavior', { params: cleanParams(f), signal }).then(r => r.data),
+  getOnTimePerformance: (f, signal) => api.get('/delivery/on-time-performance', { params: cleanParams(f), signal }).then(r => r.data),
 
   // Experiment
-  getExperimentSummary: (city) => api.get('/experiment/summary', { params: cleanParams({ city }) }).then(r => r.data),
-  getExperimentByCity: () => api.get('/experiment/by-city').then(r => r.data),
-  getRandomizationCheck: () => api.get('/experiment/randomization-check').then(r => r.data),
-  getWeeklyExperimentEffect: (city) => api.get('/experiment/weekly-effect', { params: cleanParams({ city }) }).then(r => r.data),
+  getExperimentSummary: (city, signal) => api.get('/experiment/summary', { params: cleanParams({ city }), signal }).then(r => r.data),
+  getExperimentByCity: (signal) => api.get('/experiment/by-city', { signal }).then(r => r.data),
+  getRandomizationCheck: (signal) => api.get('/experiment/randomization-check', { signal }).then(r => r.data),
+  getWeeklyExperimentEffect: (city, signal) => api.get('/experiment/weekly-effect', { params: cleanParams({ city }), signal }).then(r => r.data),
 
   // Data Quality & Ingestion
   getDataQualitySummary: () => api.get('/data-quality/summary').then(r => r.data),
@@ -98,9 +102,9 @@ export const zipptoApi = {
   },
 
   // Forecast, AI & Reports
-  getNightForecast: (city) => api.get('/forecast/night-demand', { params: cleanParams({ city }) }).then(r => r.data),
-  askAi: (question) => api.post('/ai/ask', { question }).then(r => r.data),
-  getReportsSummary: () => api.get('/reports/summary').then(r => r.data),
+  getNightForecast: (city, signal) => api.get('/forecast/night-demand', { params: cleanParams({ city }), signal }).then(r => r.data),
+  askAi: (question, signal) => api.post('/ai/ask', { question }, { signal }).then(r => r.data),
+  getReportsSummary: (signal) => api.get('/reports/summary', { timeout: 60000, signal }).then(r => r.data),
   exportReportCsvUrl: (type = 'questions') =>
     `${import.meta.env.VITE_API_BASE_URL || '/api'}/reports/export/csv?type=${encodeURIComponent(type)}`,
 }

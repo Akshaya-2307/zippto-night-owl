@@ -4,7 +4,7 @@ import {
   ResponsiveContainer, ComposedChart, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend
 } from 'recharts'
 import { Download, Printer, ChevronDown, ChevronUp, FileSpreadsheet } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useToast } from '../context/ToastContext'
 import { ChartCard, LoadingState, ErrorState, PageHeader } from '../components/UiPrimitives'
 import { DataTable } from '../components/DataTable'
@@ -31,22 +31,31 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [b, f] = await Promise.all([
-        zipptoApi.getReportsSummary(),
-        zipptoApi.getNightForecast(null),
+        zipptoApi.getReportsSummary(signal),
+        zipptoApi.getNightForecast(null, signal),
       ])
+      if (signal?.aborted) return
       setBundle(b); setForecast(f)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
 
   const questions = bundle?.questions || []
   const ov = bundle?.executiveOverview || {}

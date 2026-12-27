@@ -33,6 +33,14 @@ public class BusinessQuestionsService {
     }
 
     public List<Map<String, Object>> getAll12Answers() {
+        return getAll12Answers(null, null, null);
+    }
+
+    public List<Map<String, Object>> getAll12Answers(
+        Map<String, Object> precomputedCmSummary,
+        List<Map<String, Object>> precomputedCityMargins,
+        Map<String, Object> precomputedExpSummary
+    ) {
         List<Map<String, Object>> list = new ArrayList<>();
 
         // Q1
@@ -124,8 +132,10 @@ public class BusinessQuestionsService {
             "Post-launch delivered orders"));
 
         // Q6
-        Map<String, Object> cmSummary = marginService.getContributionMarginSummary(
-            AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH"));
+        Map<String, Object> cmSummary = precomputedCmSummary != null
+            ? precomputedCmSummary
+            : marginService.getContributionMarginSummary(
+                AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH"));
         list.add(q(6, "Contribution Margin per Order – Night vs Day",
             "Night: INR " + cmSummary.get("nightMarginPerOrder") + " | Day: INR " + cmSummary.get("dayMarginPerOrder"),
             Map.of(
@@ -142,8 +152,10 @@ public class BusinessQuestionsService {
             "Post-launch delivered orders + all 896 night-enabled store-nights"));
 
         // Q7
-        List<Map<String, Object>> cityMargins = marginService.getMarginByCity(
-            AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH"));
+        List<Map<String, Object>> cityMargins = precomputedCityMargins != null
+            ? new ArrayList<>(precomputedCityMargins)
+            : marginService.getMarginByCity(
+                AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH"));
         cityMargins.sort(Comparator.comparing(m -> OrderAnalyticsService.toBd(m.get("nightMarginPerOrder"))));
         Map<String, Object> worstCity = cityMargins.isEmpty() ? Map.of() : cityMargins.get(0);
         list.add(q(7, "City with Most Negative Night Margin/Order",
@@ -219,7 +231,9 @@ public class BusinessQuestionsService {
             "All raw order rows"));
 
         // Q12
-        Map<String, Object> exp = experimentService.getSummary(null);
+        Map<String, Object> exp = precomputedExpSummary != null
+            ? precomputedExpSummary
+            : experimentService.getSummary(null);
         if (exp.containsKey("nightOrdersPerUser")) {
             @SuppressWarnings("unchecked")
             Map<String, Object> nightMetric = (Map<String, Object>) exp.get("nightOrdersPerUser");

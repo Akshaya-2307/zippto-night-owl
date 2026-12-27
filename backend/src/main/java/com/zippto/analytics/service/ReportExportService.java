@@ -4,6 +4,7 @@ import com.zippto.analytics.dto.AnalyticsFilter;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Generates consistent, backend-verified CSV exports and unified report payloads
@@ -34,16 +35,31 @@ public class ReportExportService {
 
     public Map<String, Object> getUnifiedReportsBundle() {
         AnalyticsFilter postLaunch = AnalyticsFilter.of(null, null, null, null, null, null, null, null, "POST_LAUNCH");
+        // Run independent heavy aggregations concurrently and share results across sections & 12 questions
+        CompletableFuture<Map<String, Object>> ueFut = CompletableFuture.supplyAsync(() -> marginService.getContributionMarginSummary(postLaunch));
+        CompletableFuture<List<Map<String, Object>>> cityFut = CompletableFuture.supplyAsync(() -> marginService.getMarginByCity(postLaunch));
+        CompletableFuture<Map<String, Object>> expFut = CompletableFuture.supplyAsync(() -> experimentService.getSummary(null));
+        CompletableFuture<List<Map<String, Object>>> expCityFut = CompletableFuture.supplyAsync(experimentService::getCityLevelEffects);
+        CompletableFuture<Map<String, Object>> nvdFut = CompletableFuture.supplyAsync(() -> orderService.getNightVsDay(postLaunch));
+        CompletableFuture<Map<String, Object>> dqFut = CompletableFuture.supplyAsync(dqService::getSummary);
+        CompletableFuture<List<Map<String, Object>>> logsFut = CompletableFuture.supplyAsync(dqService::getCleaningLog);
+
+        Map<String, Object> ue = ueFut.join();
+        List<Map<String, Object>> cities = cityFut.join();
+        Map<String, Object> exp = expFut.join();
+        Map<String, Object> overview = orderService.getOverview(postLaunch, marginService, ue);
+        List<Map<String, Object>> questions = questionsService.getAll12Answers(ue, cities, exp);
+
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("questions", questionsService.getAll12Answers());
-        out.put("executiveOverview", orderService.getOverview(postLaunch, marginService));
-        out.put("nightVsDay", orderService.getNightVsDay(postLaunch));
-        out.put("cityComparison", marginService.getMarginByCity(postLaunch));
-        out.put("unitEconomics", marginService.getContributionMarginSummary(postLaunch));
-        out.put("experimentSummary", experimentService.getSummary(null));
-        out.put("experimentByCity", experimentService.getCityLevelEffects());
-        out.put("dataQualitySummary", dqService.getSummary());
-        out.put("cleaningLogs", dqService.getCleaningLog());
+        out.put("questions", questions);
+        out.put("executiveOverview", overview);
+        out.put("nightVsDay", nvdFut.join());
+        out.put("cityComparison", cities);
+        out.put("unitEconomics", ue);
+        out.put("experimentSummary", exp);
+        out.put("experimentByCity", expCityFut.join());
+        out.put("dataQualitySummary", dqFut.join());
+        out.put("cleaningLogs", logsFut.join());
         return out;
     }
 
@@ -192,8 +208,16 @@ public class ReportExportService {
         return new ExportedCsv("zippto_data_quality_report.csv", csv.toString());
     }
 
-    private static String cell(Object v) {
-        String s = v == null ? "" : v.toString();
+    static String cell(Object v) {
+        if (v == null) return "\"\"";
+        String s = v.toString();
+        // Neutralize spreadsheet formula injection (CWE-1236) on non-numeric strings
+        if (!s.isEmpty() && !(v instanceof Number) && !s.matches("^-?\\d+(\\.\\d+)?$")) {
+            char first = s.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+                s = "'" + s;
+            }
+        }
         return "\"" + s.replace("\"", "\"\"") + "\"";
     }
 

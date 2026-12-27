@@ -33,6 +33,14 @@ public class OrderAnalyticsService {
     }
 
     public Map<String, Object> getOverview(AnalyticsFilter filter, ContributionMarginService marginService) {
+        return getOverview(filter, marginService, null);
+    }
+
+    public Map<String, Object> getOverview(
+        AnalyticsFilter filter,
+        ContributionMarginService marginService,
+        Map<String, Object> precomputedMarginSummary
+    ) {
         List<Object> params = new ArrayList<>();
         StringBuilder where = new StringBuilder();
         SqlFilterBuilder.appendOrderFilters("o", filter, true, true, where, params);
@@ -66,26 +74,26 @@ public class OrderAnalyticsService {
         BigDecimal refunds = toBd(row.get("refunds"));
         BigDecimal netGmv = grossGmv.subtract(refunds);
 
-        // Overall repeat customer rate within filtered population
-        Long repeatCusts = jdbc.queryForObject("""
-            SELECT COUNT(*) FROM (
-                SELECT o.customer_id FROM orders o
-        """ + expJoin + where + " GROUP BY o.customer_id HAVING COUNT(*) >= 2) t", Long.class, params.toArray());
-        long repeatCount = repeatCusts == null ? 0 : repeatCusts;
-
-        // Night repeat customer rate within filtered population (customers with >= 2 night orders / customers with >= 1 night order)
-        Map<String, Object> nightRepRow = jdbc.queryForMap("""
+        // Combined overall & night repeat customer counts in a single customer-grouped scan
+        Map<String, Object> repeatRow = jdbc.queryForMap("""
             SELECT
-                COUNT(*) AS nightCustomers,
-                COALESCE(SUM(CASE WHEN cnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatNightCustomers
+                COALESCE(SUM(CASE WHEN totCnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatCustomers,
+                COALESCE(SUM(CASE WHEN nightCnt >= 1 THEN 1 ELSE 0 END), 0) AS nightCustomers,
+                COALESCE(SUM(CASE WHEN nightCnt >= 2 THEN 1 ELSE 0 END), 0) AS repeatNightCustomers
             FROM (
-                SELECT o.customer_id, COUNT(*) AS cnt FROM orders o
-        """ + expJoin + where + " AND o.is_night = 1 GROUP BY o.customer_id) t", params.toArray());
-        long nightCustomers = toLong(nightRepRow.get("nightCustomers"));
-        long repeatNightCustomers = toLong(nightRepRow.get("repeatNightCustomers"));
+                SELECT o.customer_id,
+                       COUNT(*) AS totCnt,
+                       SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS nightCnt
+                FROM orders o
+        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray());
+        long repeatCount = toLong(repeatRow.get("repeatCustomers"));
+        long nightCustomers = toLong(repeatRow.get("nightCustomers"));
+        long repeatNightCustomers = toLong(repeatRow.get("repeatNightCustomers"));
 
-        // Contribution margin (includes store-night fixed costs!)
-        Map<String, Object> marginSummary = marginService.getContributionMarginSummary(filter);
+        // Contribution margin (reuse precomputed summary if already computed by caller)
+        Map<String, Object> marginSummary = precomputedMarginSummary != null
+            ? precomputedMarginSummary
+            : marginService.getContributionMarginSummary(filter);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalDeliveredOrders", totalOrders);

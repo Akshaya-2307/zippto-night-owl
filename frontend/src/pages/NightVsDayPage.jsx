@@ -4,7 +4,7 @@ import {
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell
 } from 'recharts'
 import { Search, ChevronLeft, ChevronRight, Moon, Sun, TrendingUp, AlertTriangle } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
@@ -18,35 +18,51 @@ export default function NightVsDayPage() {
   const [weekly, setWeekly] = useState([])
   const [delivery, setDelivery] = useState(null)
   const [ordersPage, setOrdersPage] = useState({ content: [], page: 0, totalPages: 0, totalElements: 0 })
+  const [ordersError, setOrdersError] = useState(null)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [a, b, w, c] = await Promise.all([
-        zipptoApi.getNightVsDay(filters),
-        zipptoApi.getHourlyPerformance(filters),
-        zipptoApi.getWeeklyPerformance(filters),
-        zipptoApi.getOnTimePerformance(filters),
+        zipptoApi.getNightVsDay(filters, signal),
+        zipptoApi.getHourlyPerformance(filters, signal),
+        zipptoApi.getWeeklyPerformance(filters, signal),
+        zipptoApi.getOnTimePerformance(filters, signal),
       ])
+      if (signal?.aborted) return
       setNvd(a); setHourly(b); setWeekly(w); setDelivery(c)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load(); setPage(0) }, [JSON.stringify(filters)])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    setPage(0)
+    return () => controller.abort()
+  }, [JSON.stringify(filters)])
 
   useEffect(() => {
-    zipptoApi.getOrders({ ...filters, page, size: 10, search })
-      .then(setOrdersPage)
-      .catch(() => {})
+    const controller = new AbortController()
+    setOrdersError(null)
+    zipptoApi.getOrders({ ...filters, page, size: 10, search }, controller.signal)
+      .then(data => { if (!controller.signal.aborted) setOrdersPage(data) })
+      .catch(e => { if (!isAbortError(e)) setOrdersError(e?.response?.data?.message || e.message) })
+    return () => controller.abort()
   }, [JSON.stringify(filters), page, search])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!nvd || nvd.totalOrders === 0) {
     return <EmptyState title="No orders match the current filters" onAction={resetFilters} />
   }
@@ -80,6 +96,7 @@ export default function NightVsDayPage() {
       <PageHeader
         title="Night vs Day Analytics"
         subtitle="Operational and revenue comparison between Night Owl (00:00–03:59 IST) and Daytime (04:00–23:59 IST) delivered orders"
+        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
       />
 
       <StaggerGrid>
@@ -181,7 +198,7 @@ export default function NightVsDayPage() {
       <RevealSection delay={0.05}>
         <div className="z-grid-12">
           <div className="z-col-6">
-            <ChartCard title="Hourly Order Distribution & Rider Cost" subtitle="Night hours incur ₹58/order rider payout vs ₹34 daytime">
+            <ChartCard title="Hourly Order Distribution & Rider Cost" subtitle="Night hours (00–03 IST) incur ₹58/order vs ₹42 (04–05, 22–23) & ₹34 (06–21) daytime">
               <div className="z-chart-box">
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart data={hourly}>
@@ -259,6 +276,9 @@ export default function NightVsDayPage() {
             </div>
           }
         >
+          {ordersError ? (
+            <ErrorState message={ordersError} onRetry={() => setPage(p => p)} />
+          ) : (
           <div className="z-table-wrap">
             <table className="z-table">
               <thead>
@@ -304,6 +324,7 @@ export default function NightVsDayPage() {
               </tbody>
             </table>
           </div>
+          )}
           <div className="z-pagination">
             <span>Page {ordersPage.page + 1} of {Math.max(1, ordersPage.totalPages)}</span>
             <div className="flex items-center gap-1.5">

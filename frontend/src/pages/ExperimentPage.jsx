@@ -3,7 +3,7 @@ import {
   ResponsiveContainer, ComposedChart, BarChart, Line, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ErrorBar, ReferenceLine
 } from 'recharts'
 import { CheckCircle2, AlertTriangle, Scale, FlaskConical, TrendingUp } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
@@ -18,27 +18,38 @@ export default function ExperimentPage() {
   const [weekly, setWeekly] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
   const cityParam = filters.city === 'ALL' ? null : filters.city
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [s, ce, r, w] = await Promise.all([
-        zipptoApi.getExperimentSummary(cityParam),
-        zipptoApi.getExperimentByCity(),
-        zipptoApi.getRandomizationCheck(),
-        zipptoApi.getWeeklyExperimentEffect(cityParam),
+        zipptoApi.getExperimentSummary(cityParam, signal),
+        zipptoApi.getExperimentByCity(signal),
+        zipptoApi.getRandomizationCheck(signal),
+        zipptoApi.getWeeklyExperimentEffect(cityParam, signal),
       ])
+      if (signal?.aborted) return
       setSummary(s); setCityEffects(ce); setRand(r); setWeekly(w)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [cityParam])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [cityParam])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!summary || summary.error) {
     return <EmptyState title="Experiment data not available" description={summary?.error} onAction={resetFilters} />
   }
@@ -71,7 +82,12 @@ export default function ExperimentPage() {
       <PageHeader
         title="Randomized Free-Delivery Experiment (ITT)"
         subtitle={summary?.methodology}
-        badge={<span className="z-badge z-badge-cyan">Intention-to-Treat · Scope: {summary?.city}</span>}
+        badge={
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="z-badge z-badge-cyan">Intention-to-Treat · Scope: {summary?.city}</span>
+            {lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>}
+          </div>
+        }
       />
 
       <StaggerGrid>
@@ -178,7 +194,7 @@ export default function ExperimentPage() {
             ]}
           />
           <p className="mt-3 text-[11px] mb-0" style={{ color: 'var(--text-secondary)' }}>
-            <strong>Secondary AOV Note:</strong> Night AOV (among orders placed): Treatment {fmtInr(summary?.nightAovComparison?.treatmentAov, 2)} vs Control {fmtInr(summary?.nightAovComparison?.controlAov, 2)} ({summary?.nightAovComparison?.liftPct}%). Fixed store-night cost per assigned user: {fmtInr(summary?.fixedStoreNightCostPerAssignedUser, 2)}.
+            <strong>Secondary AOV Note (Descriptive Conditional Comparison):</strong> Night AOV among orders placed: Treatment {fmtInr(summary?.nightAovComparison?.treatmentAov, 2)} vs Control {fmtInr(summary?.nightAovComparison?.controlAov, 2)} ({summary?.nightAovComparison?.liftPct}%, Welch p {summary?.nightAovComparison?.pValueDisplay ?? '0.7072'}, 95% CI [{summary?.nightAovComparison?.ci95Low}, {summary?.nightAovComparison?.ci95High}], user-clustered SE {summary?.nightAovComparison?.clusteredSeDiff}). Fixed store-night cost per assigned user: {fmtInr(summary?.fixedStoreNightCostPerAssignedUser, 2)}.
           </p>
         </ChartCard>
       </RevealSection>

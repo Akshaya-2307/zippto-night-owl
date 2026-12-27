@@ -3,7 +3,7 @@ import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, Cell
 } from 'recharts'
 import { SlidersHorizontal, Moon, Sun, Building2, IndianRupee } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
@@ -28,29 +28,46 @@ export default function UnitEconomicsPage() {
     city: 'ALL',
   })
   const [simResult, setSimResult] = useState(null)
+  const [simError, setSimError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [a, b, c, s] = await Promise.all([
-        zipptoApi.getContributionMargin(filters),
-        zipptoApi.getMarginByHour(filters),
-        zipptoApi.getMarginByCity(filters),
-        zipptoApi.getMarginByStore(filters),
+        zipptoApi.getContributionMargin(filters, signal),
+        zipptoApi.getMarginByHour(filters, signal),
+        zipptoApi.getMarginByCity(filters, signal),
+        zipptoApi.getMarginByStore(filters, signal),
       ])
+      if (signal?.aborted) return
       setCm(a); setByHour(b); setByCity(c); setByStore(s)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [JSON.stringify(filters)])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [JSON.stringify(filters)])
 
   useEffect(() => {
-    zipptoApi.runWhatIf(sim).then(setSimResult).catch(() => {})
+    const controller = new AbortController()
+    setSimError(null)
+    zipptoApi.runWhatIf(sim, controller.signal)
+      .then(res => { if (!controller.signal.aborted) setSimResult(res) })
+      .catch(e => { if (!isAbortError(e)) setSimError(e?.response?.data?.message || e.message) })
+    return () => controller.abort()
   }, [JSON.stringify(sim)])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!cm || cm.totalOrders === 0) {
     return <EmptyState title="No unit economics data matches the current filters" onAction={resetFilters} />
   }
@@ -92,6 +109,7 @@ export default function UnitEconomicsPage() {
       <PageHeader
         title="Unit Economics & Financial Waterfall"
         subtitle={`${cm?.formula} — ${cm?.allocationMethod}`}
+        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
       />
 
       <StaggerGrid>
@@ -324,7 +342,13 @@ export default function UnitEconomicsPage() {
               </div>
             </div>
 
-            {simResult?.simulated && (
+            {simError && (
+              <div className="z-col-4 rounded-lg p-3 text-xs" style={{ backgroundColor: 'var(--color-danger-soft)', color: 'var(--color-danger)' }}>
+                Simulation error: {simError}
+              </div>
+            )}
+
+            {simResult?.simulated && !simError && (
               <div className="z-col-4 rounded-lg p-4 space-y-2.5" style={{ backgroundColor: 'var(--bg-primary)', border: '1px solid var(--border-color)' }}>
                 <div className="z-kpi-label">Projected Night P&amp;L</div>
                 <div className="flex justify-between text-xs">

@@ -8,7 +8,7 @@ import {
   ShoppingBag, IndianRupee, TrendingUp, Moon, Users, Clock, AlertCircle,
   Wallet, Lightbulb, ShieldAlert, Sparkles, FileText
 } from 'lucide-react'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { KpiCard, ChartCard, LoadingState, ErrorState, EmptyState } from '../components/UiPrimitives'
 import { StaggerGrid, StaggerItem, RevealSection } from '../components/MotionPrimitives'
@@ -25,34 +25,42 @@ export default function ExecutiveDashboard() {
   const [margin, setMargin] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true)
     setError(null)
     try {
       const [ov, wk, ct, hr, cm] = await Promise.all([
-        zipptoApi.getOverview(filters),
-        zipptoApi.getWeeklyPerformance({ ...filters, period: 'ALL', startDate: '', endDate: '', week: '' }),
-        zipptoApi.getCityPerformance(filters),
-        zipptoApi.getHourlyPerformance(filters),
-        zipptoApi.getContributionMargin(filters),
+        zipptoApi.getOverview(filters, signal),
+        zipptoApi.getWeeklyPerformance({ ...filters, period: 'ALL', startDate: '', endDate: '', week: '' }, signal),
+        zipptoApi.getCityPerformance(filters, signal),
+        zipptoApi.getHourlyPerformance(filters, signal),
+        zipptoApi.getContributionMargin(filters, signal),
       ])
+      if (signal?.aborted) return
       setOverview(ov)
       setWeekly(wk)
       setCities(ct)
       setHourly(hr)
       setMargin(cm)
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
     } catch (e) {
+      if (isAbortError(e)) return
       setError(e?.response?.data?.message || e.message)
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
   }
 
-  useEffect(() => { load() }, [JSON.stringify(filters)])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [JSON.stringify(filters)])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!overview || overview.totalDeliveredOrders === 0) {
     return (
       <EmptyState
@@ -92,6 +100,7 @@ export default function ExecutiveDashboard() {
             <span className="z-badge z-badge-info">{periodLabel}</span>
             {filters.city !== 'ALL' && <span className="z-badge z-badge-cyan">{filters.city}</span>}
             {filters.experimentGroup !== 'ALL' && <span className="z-badge z-badge-neutral">{filters.experimentGroup}</span>}
+            {lastUpdated && <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span>}
           </div>
           <p className="z-page-subtitle">
             Unit economics, delivery SLA, and experiment telemetry across IST-normalized MySQL 8 data.

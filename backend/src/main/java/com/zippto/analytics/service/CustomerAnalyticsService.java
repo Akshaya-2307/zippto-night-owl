@@ -6,6 +6,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 public class CustomerAnalyticsService {
@@ -97,7 +98,7 @@ public class CustomerAnalyticsService {
             ? " JOIN experiment_assignments ea ON ea.customer_id = o.customer_id "
             : "";
 
-        Map<String, Object> overlap = jdbc.queryForMap("""
+        CompletableFuture<Map<String, Object>> overlapFut = CompletableFuture.supplyAsync(() -> jdbc.queryForMap("""
             SELECT
                 COUNT(*) AS totalActiveCustomers,
                 COALESCE(SUM(CASE WHEN nightCnt > 0 AND dayCnt = 0 THEN 1 ELSE 0 END), 0) AS nightOnlyCustomers,
@@ -110,16 +111,20 @@ public class CustomerAnalyticsService {
                        SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS nightCnt,
                        SUM(CASE WHEN o.is_night = 0 THEN 1 ELSE 0 END) AS dayCnt
                 FROM orders o
-        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray());
+        """ + expJoin + where + " GROUP BY o.customer_id) t", params.toArray()));
 
-        List<Map<String, Object>> segmentBehavior = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> segFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             WITH post_seg AS (
                 SELECT
                     o.customer_id,
                     SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS postNight,
                     SUM(CASE WHEN o.is_night = 0 THEN 1 ELSE 0 END) AS postDay,
-                    SUM(o.gmv) AS postGmv
+                    SUM(o.gmv) AS postGmv,
+                    SUM(cfg.gross_margin_on_goods * (o.gmv - o.discount) + o.delivery_fee) AS postNetRev,
+                    SUM(cfg.gross_margin_on_goods * (o.gmv - o.discount) + o.delivery_fee - rc.rider_cost_per_order - cfg.packaging_cost_per_order) AS postVarCm
                 FROM orders o
+                CROSS JOIN (SELECT gross_margin_on_goods, packaging_cost_per_order FROM packaging_costs WHERE config_key = 'default') cfg
+                JOIN rider_costs rc ON rc.hour = o.order_hour
         """ + expJoin + where + """
                 GROUP BY o.customer_id
             ),
@@ -136,6 +141,12 @@ public class CustomerAnalyticsService {
                     ELSE 'Day Only'
                 END AS customerSegment,
                 COUNT(*) AS customers,
+                SUM(p.postDay + p.postNight) AS totalOrders,
+                ROUND(SUM(p.postGmv), 2) AS totalGmv,
+                ROUND(SUM(p.postNetRev), 2) AS totalNetRevenue,
+                ROUND(SUM(p.postVarCm), 2) AS totalVarMargin,
+                ROUND(SUM(p.postVarCm) / NULLIF(COUNT(*), 0), 2) AS varMarginPerUser,
+                ROUND(SUM(p.postVarCm) / NULLIF(SUM(p.postDay + p.postNight), 0), 2) AS varMarginPerOrder,
                 ROUND(AVG(COALESCE(pr.preOrders, 0)), 2) AS avgPreLaunchOrders,
                 ROUND(AVG(p.postDay), 2) AS avgPostLaunchDayOrders,
                 ROUND(AVG(p.postNight), 2) AS avgPostLaunchNightOrders,
@@ -143,10 +154,10 @@ public class CustomerAnalyticsService {
             FROM post_seg p
             LEFT JOIN pre_ord pr ON pr.customer_id = p.customer_id
             GROUP BY customerSegment
-            ORDER BY customers DESC
-        """, params.toArray());
+            ORDER BY totalVarMargin DESC
+        """, params.toArray()));
 
-        List<Map<String, Object>> nightFreq = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> freqFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT
                 CASE
                     WHEN cnt = 1 THEN '1 order'
@@ -166,9 +177,9 @@ public class CustomerAnalyticsService {
             ) t
             GROUP BY frequencyBucket
             ORDER BY MIN(cnt) ASC
-        """, params.toArray());
+        """, params.toArray()));
 
-        List<Map<String, Object>> cohorts = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> cohortFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             WITH first_night AS (
                 SELECT o.customer_id, MIN(o.week_number) AS cohortWeek
                 FROM orders o
@@ -196,10 +207,10 @@ public class CustomerAnalyticsService {
             FROM activity a
             JOIN cohort_size cs ON cs.cohortWeek = a.cohortWeek
             ORDER BY a.cohortWeek, a.activeWeek
-        """, params.toArray());
+        """, params.toArray()));
 
         // Weekly customer behavior trends (active buyers, night buyers, repeat buyers in week)
-        List<Map<String, Object>> weeklyTrends = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> weeklyFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             SELECT
                 o.week_number AS weekNumber,
                 COUNT(DISTINCT o.customer_id) AS activeCustomers,
@@ -208,10 +219,10 @@ public class CustomerAnalyticsService {
                 COUNT(*) AS totalOrders,
                 ROUND(COUNT(*) / NULLIF(COUNT(DISTINCT o.customer_id), 0), 2) AS ordersPerActiveCustomer
             FROM orders o
-        """ + expJoin + where + " GROUP BY o.week_number ORDER BY o.week_number ASC", params.toArray());
+        """ + expJoin + where + " GROUP BY o.week_number ORDER BY o.week_number ASC", params.toArray()));
 
         // City-level customer performance summary
-        List<Map<String, Object>> cityPerformance = jdbc.queryForList("""
+        CompletableFuture<List<Map<String, Object>>> cityFut = CompletableFuture.supplyAsync(() -> jdbc.queryForList("""
             WITH cust_tot AS (
                 SELECT city, COUNT(*) AS registeredCustomers
                 FROM customers
@@ -244,15 +255,15 @@ public class CustomerAnalyticsService {
             LEFT JOIN cust_tot ct ON ct.city = co.city
             GROUP BY co.city
             ORDER BY activeCustomers DESC
-        """, params.toArray());
+        """, params.toArray()));
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("overlap", overlap);
-        out.put("segmentBehavior", segmentBehavior);
-        out.put("nightFrequencyDistribution", nightFreq);
-        out.put("weeklyNightCohorts", cohorts);
-        out.put("weeklyCustomerTrends", weeklyTrends);
-        out.put("cityCustomerPerformance", cityPerformance);
+        out.put("overlap", overlapFut.join());
+        out.put("segmentBehavior", segFut.join());
+        out.put("nightFrequencyDistribution", freqFut.join());
+        out.put("weeklyNightCohorts", cohortFut.join());
+        out.put("weeklyCustomerTrends", weeklyFut.join());
+        out.put("cityCustomerPerformance", cityFut.join());
         return out;
     }
 }

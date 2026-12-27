@@ -48,6 +48,8 @@ public class ExperimentAnalysisService {
                 SUM(COALESCE(p.dayOrders, 0)) AS sumDayOrders,
                 SUM(COALESCE(p.nightGmv, 0)) AS sumNightGmv,
                 SUM(POWER(COALESCE(p.nightGmv, 0), 2)) AS sumSqNightGmv,
+                SUM(COALESCE(p.sumSqNightOrderGmv, 0)) AS sumSqNightOrderGmv,
+                SUM(COALESCE(p.nightGmv, 0) * COALESCE(p.nightOrders, 0)) AS sumProdNightGmvOrders,
                 SUM(COALESCE(p.nightVarCm, 0)) AS sumNightVarCm,
                 SUM(POWER(COALESCE(p.nightVarCm, 0), 2)) AS sumSqNightVarCm,
                 SUM(COALESCE(p.totalVarCm, 0)) AS sumTotalVarCm,
@@ -61,6 +63,7 @@ public class ExperimentAnalysisService {
                     SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS nightOrders,
                     SUM(CASE WHEN o.is_night = 0 THEN 1 ELSE 0 END) AS dayOrders,
                     SUM(CASE WHEN o.is_night = 1 THEN o.gmv ELSE 0 END) AS nightGmv,
+                    SUM(CASE WHEN o.is_night = 1 THEN POWER(o.gmv, 2) ELSE 0 END) AS sumSqNightOrderGmv,
                     SUM(CASE WHEN o.is_night = 1
                         THEN (cfg.gross_margin_on_goods * (o.gmv - o.discount) + o.delivery_fee - rc.rider_cost_per_order - cfg.packaging_cost_per_order)
                         ELSE 0 END) AS nightVarCm,
@@ -103,6 +106,42 @@ public class ExperimentAnalysisService {
 
         double aovNightT = nightOrdersT > 0 ? nightGmvT / nightOrdersT : 0.0;
         double aovNightC = nightOrdersC > 0 ? nightGmvC / nightOrdersC : 0.0;
+        Map<String, Object> aovWelch = welchTest(
+            "Night AOV (Order-Level, INR)",
+            Math.round(nightOrdersT), nightGmvT, toDouble(t.get("sumSqNightOrderGmv")),
+            Math.round(nightOrdersC), nightGmvC, toDouble(c.get("sumSqNightOrderGmv")),
+            2
+        );
+        // User-clustered Delta-Method variance for ratio estimator Y_bar / N_bar across assigned users
+        double sumSqResT = Math.max(0.0, toDouble(t.get("sumSqNightGmv"))
+            - 2.0 * aovNightT * toDouble(t.get("sumProdNightGmvOrders"))
+            + aovNightT * aovNightT * toDouble(t.get("sumSqNightOrders")));
+        double sumSqResC = Math.max(0.0, toDouble(c.get("sumSqNightGmv"))
+            - 2.0 * aovNightC * toDouble(c.get("sumProdNightGmvOrders"))
+            + aovNightC * aovNightC * toDouble(c.get("sumSqNightOrders")));
+        double varClustT = (nT > 1 && nightOrdersT > 0) ? (nT / (double) (nT - 1)) * sumSqResT / (nightOrdersT * nightOrdersT) : 0.0;
+        double varClustC = (nC > 1 && nightOrdersC > 0) ? (nC / (double) (nC - 1)) * sumSqResC / (nightOrdersC * nightOrdersC) : 0.0;
+        double clustSeDiff = Math.sqrt(varClustT + varClustC);
+        double aovDiff = aovNightT - aovNightC;
+        double clustZ = clustSeDiff > 0 ? aovDiff / clustSeDiff : 0.0;
+        double clustP = clustSeDiff > 0 ? 2.0 * (1.0 - STANDARD_NORMAL.cumulativeProbability(Math.abs(clustZ))) : 1.0;
+
+        Map<String, Object> nightAovComparison = new LinkedHashMap<>();
+        nightAovComparison.put("treatmentAov", round(aovNightT, 2));
+        nightAovComparison.put("controlAov", round(aovNightC, 2));
+        nightAovComparison.put("diff", aovWelch.get("diff"));
+        nightAovComparison.put("liftPct", aovWelch.get("relativeLiftPct"));
+        nightAovComparison.put("tStat", aovWelch.get("testStatistic"));
+        nightAovComparison.put("degreesOfFreedom", aovWelch.get("degreesOfFreedom"));
+        nightAovComparison.put("ci95Low", aovWelch.get("ci95Low"));
+        nightAovComparison.put("ci95High", aovWelch.get("ci95High"));
+        nightAovComparison.put("pValue", aovWelch.get("pValue"));
+        nightAovComparison.put("pValueDisplay", aovWelch.get("pValueDisplay"));
+        nightAovComparison.put("significant", aovWelch.get("significant"));
+        nightAovComparison.put("clusteredSeDiff", round(clustSeDiff, 4));
+        nightAovComparison.put("clusteredCi95Low", round(aovDiff - 1.959964 * clustSeDiff, 2));
+        nightAovComparison.put("clusteredCi95High", round(aovDiff + 1.959964 * clustSeDiff, 2));
+        nightAovComparison.put("clusteredPValue", round(clustP, 4));
 
         Map<String, Object> nightOrdersPerUser = welchTest(
             "Night Orders per Assigned User",
@@ -161,12 +200,7 @@ public class ExperimentAnalysisService {
         out.put("nightRepeatAmongBuyers", nightRepeatAmongBuyers);
         out.put("nightMarginPerUser", nightVarCmPerUser);
         out.put("totalMarginPerUser", totalVarCmPerUser);
-        out.put("nightAovComparison", Map.of(
-            "treatmentAov", round(aovNightT, 2),
-            "controlAov", round(aovNightC, 2),
-            "diff", round(aovNightT - aovNightC, 2),
-            "liftPct", aovNightC > 0 ? round((aovNightT - aovNightC) / aovNightC * 100.0, 2) : 0.0
-        ));
+        out.put("nightAovComparison", nightAovComparison);
         out.put("fixedStoreNightCostPerAssignedUser", round(fixedPerUser, 2));
         out.put("metrics", List.of(
             nightOrdersPerUser, nightConversion, totalOrdersPerUser,
@@ -180,22 +214,74 @@ public class ExperimentAnalysisService {
     }
 
     public List<Map<String, Object>> getCityLevelEffects() {
-        List<String> cities = jdbc.queryForList("SELECT DISTINCT city FROM customers ORDER BY city", String.class);
+        // Single-pass city + arm aggregation avoids 4 sequential scans across orders
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+            SELECT
+                c.city AS city,
+                ea.experiment_group AS grp,
+                COUNT(*) AS n,
+                SUM(CASE WHEN COALESCE(p.nightOrders, 0) > 0 THEN 1 ELSE 0 END) AS nightConverters,
+                SUM(COALESCE(p.nightOrders, 0)) AS sumNightOrders,
+                SUM(POWER(COALESCE(p.nightOrders, 0), 2)) AS sumSqNightOrders,
+                SUM(COALESCE(p.nightVarCm, 0)) AS sumNightVarCm,
+                SUM(POWER(COALESCE(p.nightVarCm, 0), 2)) AS sumSqNightVarCm
+            FROM experiment_assignments ea
+            JOIN customers c ON c.customer_id = ea.customer_id
+            LEFT JOIN (
+                SELECT
+                    o.customer_id,
+                    SUM(CASE WHEN o.is_night = 1 THEN 1 ELSE 0 END) AS nightOrders,
+                    SUM(CASE WHEN o.is_night = 1
+                        THEN (cfg.gross_margin_on_goods * (o.gmv - o.discount) + o.delivery_fee - rc.rider_cost_per_order - cfg.packaging_cost_per_order)
+                        ELSE 0 END) AS nightVarCm
+                FROM orders o
+                CROSS JOIN (SELECT gross_margin_on_goods, packaging_cost_per_order FROM packaging_costs WHERE config_key = 'default') cfg
+                JOIN rider_costs rc ON rc.hour = o.order_hour
+                WHERE o.status = 'DELIVERED' AND o.is_post_launch = 1
+                GROUP BY o.customer_id
+            ) p ON p.customer_id = ea.customer_id
+            GROUP BY c.city, ea.experiment_group
+            ORDER BY c.city
+        """);
+
+        Map<String, Map<String, Map<String, Object>>> byCity = new TreeMap<>();
+        for (Map<String, Object> r : rows) {
+            String city = (String) r.get("city");
+            String grp = (String) r.get("grp");
+            byCity.computeIfAbsent(city, k -> new HashMap<>()).put(grp, r);
+        }
+
         List<Map<String, Object>> out = new ArrayList<>();
-        for (String city : cities) {
-            Map<String, Object> summary = getSummary(city);
-            if (summary.containsKey("error")) continue;
-            @SuppressWarnings("unchecked") Map<String, Object> groups = (Map<String, Object>) summary.get("groups");
-            @SuppressWarnings("unchecked") Map<String, Object> t = (Map<String, Object>) groups.get("free_delivery");
-            @SuppressWarnings("unchecked") Map<String, Object> c = (Map<String, Object>) groups.get("control");
-            @SuppressWarnings("unchecked") Map<String, Object> ordersTest = (Map<String, Object>) summary.get("nightOrdersPerUser");
-            @SuppressWarnings("unchecked") Map<String, Object> convTest = (Map<String, Object>) summary.get("nightConversion");
-            @SuppressWarnings("unchecked") Map<String, Object> marginTest = (Map<String, Object>) summary.get("nightMarginPerUser");
+        for (Map.Entry<String, Map<String, Map<String, Object>>> entry : byCity.entrySet()) {
+            String city = entry.getKey();
+            Map<String, Object> t = entry.getValue().get("free_delivery");
+            Map<String, Object> c = entry.getValue().get("control");
+            if (t == null || c == null) continue;
+
+            long nT = toLong(t.get("n"));
+            long nC = toLong(c.get("n"));
+            Map<String, Object> ordersTest = welchTest(
+                "Night Orders per Assigned User",
+                nT, toDouble(t.get("sumNightOrders")), toDouble(t.get("sumSqNightOrders")),
+                nC, toDouble(c.get("sumNightOrders")), toDouble(c.get("sumSqNightOrders")),
+                6
+            );
+            Map<String, Object> convTest = proportionTest(
+                "Night Conversion Rate (%)",
+                nT, toLong(t.get("nightConverters")),
+                nC, toLong(c.get("nightConverters"))
+            );
+            Map<String, Object> marginTest = welchTest(
+                "Night Variable Margin per Assigned User (INR)",
+                nT, toDouble(t.get("sumNightVarCm")), toDouble(t.get("sumSqNightVarCm")),
+                nC, toDouble(c.get("sumNightVarCm")), toDouble(c.get("sumSqNightVarCm")),
+                2
+            );
 
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("city", city);
-            row.put("treatmentUsers", t.get("assignedUsers"));
-            row.put("controlUsers", c.get("assignedUsers"));
+            row.put("treatmentUsers", nT);
+            row.put("controlUsers", nC);
             row.put("treatmentOrdersPerUser", ordersTest.get("treatmentMean"));
             row.put("controlOrdersPerUser", ordersTest.get("controlMean"));
             row.put("absoluteEffect", ordersTest.get("diff"));

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell, ReferenceLine
 } from 'recharts'
-import { zipptoApi } from '../services/api'
+import { zipptoApi, isAbortError } from '../services/api'
 import { useFilters } from '../context/FilterContext'
 import { ChartCard, LoadingState, ErrorState, EmptyState, PageHeader } from '../components/UiPrimitives'
 import { RevealSection } from '../components/MotionPrimitives'
@@ -15,23 +15,34 @@ export default function CityPerformancePage() {
   const [stores, setStores] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [lastUpdated, setLastUpdated] = useState(null)
 
-  const load = async () => {
+  const load = async (signal) => {
     setLoading(true); setError(null)
     try {
       const [c, s] = await Promise.all([
-        zipptoApi.getMarginByCity(filters),
-        zipptoApi.getMarginByStore(filters),
+        zipptoApi.getMarginByCity(filters, signal),
+        zipptoApi.getMarginByStore(filters, signal),
       ])
+      if (signal?.aborted) return
       setCities(c); setStores(s)
-    } catch (e) { setError(e?.response?.data?.message || e.message) }
-    finally { setLoading(false) }
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      if (isAbortError(e)) return
+      setError(e?.response?.data?.message || e.message)
+    } finally {
+      if (!signal?.aborted) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [JSON.stringify(filters)])
+  useEffect(() => {
+    const controller = new AbortController()
+    load(controller.signal)
+    return () => controller.abort()
+  }, [JSON.stringify(filters)])
 
   if (loading) return <LoadingState />
-  if (error) return <ErrorState message={error} onRetry={load} />
+  if (error) return <ErrorState message={error} onRetry={() => load()} />
   if (!cities.length) {
     return <EmptyState title="No city metrics match your filters" onAction={resetFilters} />
   }
@@ -43,6 +54,7 @@ export default function CityPerformancePage() {
       <PageHeader
         title="City Analytics & Store Drill-Down"
         subtitle="Comparing Bengaluru, Mumbai, Gurugram, and Hyderabad across volume, Net GMV, Net Revenue, Night CM, SLA, Refunds, and Repeat Rate"
+        badge={lastUpdated ? <span className="z-badge z-badge-neutral">Synced {lastUpdated}</span> : null}
       />
 
       <RevealSection>
